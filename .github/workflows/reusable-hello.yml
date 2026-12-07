@@ -1,0 +1,15 @@
+# V12: 他のprivate repoから呼べる再利用可能ワークフローの最小例
+name: reusable-hello
+on:
+  workflow_call:
+    inputs:
+      message:
+        type: string
+        default: "hi"
+jobs:
+  hello:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "reusable-hello from ai-flow-core: ${{ inputs.message }}"
+          echo "caller repo: ${{ github.repository }}"

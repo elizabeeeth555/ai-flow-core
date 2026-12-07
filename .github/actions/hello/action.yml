@@ -1,0 +1,13 @@
+# V12: 他のprivate repoから呼べるcomposite actionの最小例
+name: hello
+description: V12 composite action
+inputs:
+  message:
+    default: "hi"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        echo "composite hello from ai-flow-core: ${{ inputs.message }}"
+        bash "${{ github.action_path }}/../../../scripts/hello.sh"
