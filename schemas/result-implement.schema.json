@@ -1,0 +1,9 @@
+{
+  "type": "object",
+  "required": ["summary", "spec_status_updated"],
+  "additionalProperties": false,
+  "properties": {
+    "summary": {"type": "string"},
+    "spec_status_updated": {"type": "boolean"}
+  }
+}
