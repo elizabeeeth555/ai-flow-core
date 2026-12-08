@@ -1,0 +1,46 @@
+# Common CI reporting, second half: report the test result, THEN wake the dispatcher (pipeline branches only).
+# Never checks out code. Call it with `if: always()` and the result of the test job.
+name: ci-finish
+on:
+  workflow_call:
+    inputs:
+      test_result:
+        description: "needs.<test job>.result"
+        type: string
+        required: true
+      entry_workflow:
+        type: string
+        default: ai-flow-entry.yml
+      default_branch:
+        type: string
+        default: main
+permissions: {}
+jobs:
+  report:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {statuses: write, actions: write}
+    steps:
+      - name: report ci-status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ inputs.test_result }}
+        run: |
+          if [ "$RESULT" = success ]; then s=success; else s=failure; fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state=$s -f context=ci-status \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+      - name: wake the dispatcher
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENTRY: ${{ inputs.entry_workflow }}
+          BASE: ${{ inputs.default_branch }}
+        run: |
+          if ! [[ "$GITHUB_REF_NAME" =~ ^ai/issue-([0-9]+)(-r[0-9]+)?$ ]]; then
+            echo "not a pipeline branch: nothing to wake"; exit 0
+          fi
+          issue=${BASH_REMATCH[1]}
+          for attempt in 1 2 3; do
+            gh workflow run "$ENTRY" -R "$GITHUB_REPOSITORY" --ref "$BASE" -f issue="$issue" && exit 0
+            echo "dispatch attempt $attempt failed"; sleep 5
+          done
+          exit 1
