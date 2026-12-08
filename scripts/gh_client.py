@@ -2,6 +2,7 @@
 import json
 import os
 import subprocess
+import urllib.parse
 
 BOT = "github-actions[bot]"
 
@@ -63,3 +64,61 @@ def failed_ci_log(workflow, sha):
         if r["status"] == "completed" and r["conclusion"] != "success":
             return _gh(["run", "view", str(r["id"]), "-R", repo(), "--log-failed"])
     return None
+
+
+# ---------------------------------------------------------------- used by the dispatcher
+
+def _lines(path, jq):
+    out = _gh(["api", "--paginate", path, "--jq", f"{jq} | @json"])
+    return [json.loads(line) for line in out.splitlines() if line]
+
+
+def comments(number):
+    """Every comment, oldest first, with its author (callers decide whom to trust)."""
+    return _lines(f"repos/{repo()}/issues/{int(number)}/comments?per_page=100",
+                  ".[] | {id, body, created_at, login: .user.login}")
+
+
+def edit_comment(comment_id, body):
+    _gh(["api", "-X", "PATCH", f"repos/{repo()}/issues/comments/{int(comment_id)}", "--input", "-"],
+        stdin=json.dumps({"body": body}))
+
+
+def add_label(number, label):
+    _gh(["api", "-X", "POST", f"repos/{repo()}/issues/{int(number)}/labels", "-f", f"labels[]={label}"])
+
+
+def remove_label(number, label):
+    try:
+        _gh(["api", "-X", "DELETE", f"repos/{repo()}/issues/{int(number)}/labels/{urllib.parse.quote(label)}"])
+    except GhError as e:
+        if "404" not in str(e):
+            raise
+
+
+def open_issues_with(label):
+    return _lines(f"repos/{repo()}/issues?state=open&per_page=100&labels={urllib.parse.quote(label)}",
+                  ".[] | .number")
+
+
+def dispatch_stage(workflow, stage, issue):
+    """Stages always run the definition on main."""
+    _gh(["workflow", "run", workflow, "-R", repo(), "--ref", "main",
+         "-f", f"stage={stage}", "-f", f"issue={int(issue)}"])
+
+
+def workflow_runs(workflow, query="per_page=50"):
+    return json.loads(_gh(["api", f"repos/{repo()}/actions/workflows/{workflow}/runs?{query}"]))["workflow_runs"]
+
+
+def statuses(sha):
+    """Status history of a commit, newest first."""
+    return json.loads(_gh(["api", f"repos/{repo()}/commits/{sha}/statuses?per_page=100"]))
+
+
+def pr(number):
+    return json.loads(_gh(["api", f"repos/{repo()}/pulls/{int(number)}"]))
+
+
+def file_at(path, ref):
+    return _gh(["api", "-H", "Accept: application/vnd.github.raw+json", f"repos/{repo()}/contents/{path}?ref={ref}"])

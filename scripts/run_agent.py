@@ -19,7 +19,9 @@ def extract_payload(text, schema):
         return None, "schema"
     props = schema["properties"]
     if (not isinstance(data, dict) or set(schema["required"]) - set(data) or set(data) - set(props)
-            or any(not isinstance(v, TYPES[props[k]["type"]]) for k, v in data.items())):
+            or any(not isinstance(v, TYPES[props[k]["type"]]) for k, v in data.items())
+            or any("enum" in props[k] and v not in props[k]["enum"] for k, v in data.items())
+            or (data.get("outcome") == "cannot_fix" and not str(data.get("reason", "")).strip())):
         return None, "schema"
     return data, None
 

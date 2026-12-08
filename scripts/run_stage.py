@@ -17,6 +17,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts")]
 import common  # noqa: E402
+import gates  # noqa: E402
 import gh_client  # noqa: E402
 import run_agent  # noqa: E402
 from adapters import claude_code  # noqa: E402
@@ -53,10 +54,15 @@ def git_state(gitdir):
     return h.hexdigest()
 
 
+def flow_sha():
+    """The commit of main fixed by the lock (set by the workflow)."""
+    return os.environ.get("AI_FLOW_SHA") or os.environ.get("GITHUB_SHA")
+
+
 def result_skeleton(args, flow, **extra):
     return {"interface_version": 1, "run_id": f"issue-{args.issue}-{args.stage}-{os.environ.get('GITHUB_RUN_ID', 'local')}",
             "role": args.stage, "status": None, "detail": None,
-            "inputs": {"flow_sha": os.environ.get("GITHUB_SHA"), "central_sha": flow["central"]["sha"]}, **extra}
+            "inputs": {"flow_sha": flow_sha(), "central_sha": flow["central"]["sha"]}, **extra}
 
 
 # ---------------------------------------------------------------- prepare
@@ -69,9 +75,16 @@ def prepare(args):
     os.makedirs(out, exist_ok=True)
     base_sha = git(["rev-parse", "HEAD"], args.workdir).strip()
     branch = f"ai/issue-{args.issue}"
-    markers = common.parse_markers(gh_client.bot_comments(args.issue))
-    done = [m for m in markers if m.get("name") in ("implement", "fix") and m.get("status") == "done"]
-    meta = {"stage": args.stage, "issue": args.issue, "base_sha": base_sha, "branch": branch, "round": len(done) + 1}
+    comments = gh_client.comments(args.issue)
+    markers = common.parse_markers([c["body"] for c in comments if c["login"] == gh_client.BOT])
+    done = [m for m in markers if m.get("name") in ("implement", "fix") and m.get("status") == "done"
+            and m.get("head")]
+    # The dispatcher numbers the round when it starts a stage; a stage it did not start does not run.
+    started = markers[-1] if markers else {}
+    if (started.get("name"), started.get("status")) != (args.stage, "started"):
+        started = {}
+    meta = {"stage": args.stage, "issue": args.issue, "base_sha": base_sha, "branch": branch,
+            "round": int(started["round"]) if started.get("round") else None}
     result = result_skeleton(args, flow)
 
     def stop(status, detail):
@@ -80,33 +93,34 @@ def prepare(args):
         common.write_json(f"{out}/meta.json", meta)
         output(proceed="false", base_sha=base_sha, round=meta["round"])
 
+    if meta["round"] is None:
+        return stop("error", "precondition: the dispatcher has not started this stage")
+    locks = common.parse_locks(comments)
+    if len(locks) != 1 or locks[0][0] != gh_client.BOT:
+        return stop("error", "precondition: the issue needs exactly one lock written by the workflow")
+    lock = locks[0][1]
     expires = flow.get("token_expires_on")
     if expires:
         left = (datetime.date.fromisoformat(expires) - datetime.date.today()).days
         if left < flow["token_min_days_left"]:
             return stop("token_expiring", f"{left} days left")
     issue = gh_client.issue(args.issue)
-    if issue["state"] != "open" or issue["user"]["login"] != os.environ["GITHUB_REPOSITORY"].split("/")[0]:
-        return stop("error", "precondition: issue must be open and written by the repository owner")
-    body = (issue["body"] or "").replace("\r\n", "\n")
+    body = common.normalize_body(issue["body"])
     meta["title"] = issue["title"]
-    meta["issue_sha256"] = hashlib.sha256(body.encode()).hexdigest()
-    ref, allowed = common.spec_reference(body), common.work_scope(body)
-    if not ref or not allowed:
-        return stop("error", "precondition: issue lacks the spec reference or the work scope")
-    ids, spec_path, spec_sha = ref
+    meta["issue_sha256"] = common.sha256(body)
+    if meta["issue_sha256"] != lock.get("issue-sha256"):
+        return stop("hash_mismatch", "the issue body changed after the lock")
+    failures, info = gates.issue_gate(issue, flow, args.config_repo, os.environ["GITHUB_REPOSITORY"].split("/")[0])
+    failures += gates.lock_mismatches(lock, info) if not failures else []
+    if failures:
+        return stop("error", "precondition: " + "; ".join(failures))
+    ids, spec_path, spec_sha = info["ids"], info["spec_path"], info["spec_sha"]
+    allowed, excerpts = info["allowed"], info["excerpts"]
     meta.update(allowed=allowed, spec_sha=spec_sha)
     if args.stage == "implement" and done:
         return stop("error", "precondition: implement already done for this issue")
-    if args.stage == "fix":
-        if not done:
-            return stop("error", "precondition: fix without a finished implement stage")
-        if done[-1].get("issue-sha256") != meta["issue_sha256"]:
-            return stop("error", "hash_mismatch")
-    spec = git(["show", f"{spec_sha}:{spec_path}"], args.config_repo)
-    excerpts = [common.spec_excerpt(spec, i) for i in ids]
-    if not all(excerpts):
-        return stop("error", "precondition: spec id not found at the pinned commit")
+    if args.stage == "fix" and not done:
+        return stop("error", "precondition: fix without a finished implement stage")
 
     values = {
         "issue_body": body, "issue_sha256": meta["issue_sha256"], "spec_path": spec_path, "spec_sha": spec_sha,
@@ -126,7 +140,7 @@ def prepare(args):
             source = "ci"
         if log is None:
             return stop("error", "precondition: no failed test or CI log for the branch head")
-        merge_base = git(["merge-base", "HEAD", os.environ.get("GITHUB_SHA") or "origin/main"], args.workdir).strip()
+        merge_base = git(["merge-base", "HEAD", flow_sha() or "origin/main"], args.workdir).strip()
         files = git(["diff", "--name-only", "--no-renames", merge_base, "HEAD"], args.workdir).split()
         values.update(failure_log=common.clip(log, flow["failure_log_max_bytes"]), failure_source=source,
                       target_files="\n".join(f"- {p}" for p in files),
@@ -176,6 +190,8 @@ def agent(args):
     version = claude_code.cli_version(binary)
     if git_state(f"{args.workdir}/.git") != before:
         status, detail = "head_moved", None
+    elif status == "ok" and payload["outcome"] == "cannot_fix":
+        status, detail = "cannot_fix", None  # nothing is applied or tested; the dispatcher stops the issue
     elif status == "ok":
         patch = make_patch(args.run_dir, args.workdir)
         if any(s.encode() in patch for s in secrets) or common.TOKEN_SHAPE.search(patch.decode(errors="replace")):

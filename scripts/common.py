@@ -1,4 +1,5 @@
 """Small shared helpers: config, redaction, markers, Issue/SPEC parsing."""
+import hashlib
 import json
 import os
 import re
@@ -62,6 +63,49 @@ def parse_markers(bodies):
         if m:
             found.append(dict(kv.split("=", 1) for kv in m.group(1).split()))
     return found
+
+
+def parse_locks(comments):
+    """comments: [{"login", "body"}]. Returns [(login, fields)] for every comment that opens with a lock marker."""
+    found = []
+    for c in comments:
+        m = re.match(r"<!-- ai-flow:lock (.*?) -->", c["body"])
+        if m:
+            found.append((c["login"], dict(kv.split("=", 1) for kv in m.group(1).split() if "=" in kv)))
+    return found
+
+
+def lock_marker(flow_sha, issue_sha256, core_sha256, spec_sha):
+    return (f"<!-- ai-flow:lock flow-sha={flow_sha} issue-sha256={issue_sha256} "
+            f"core-sha256={core_sha256} spec-sha={spec_sha} -->")
+
+
+def normalize_body(body):
+    return (body or "").replace("\r\n", "\n")
+
+
+def sha256(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+REQUIRED_SECTIONS = ("目的", "作業範囲", "仕様IDと固定参照", "完了条件", "対象外")
+
+
+def core_sha256(body):
+    """Hash of the required sections only, ignoring blank lines and trailing spaces."""
+    parts = []
+    for title in REQUIRED_SECTIONS:
+        lines = (section(body, title) or "").split("\n")
+        parts.append(title + "\n" + "\n".join(x.rstrip() for x in lines if x.strip()))
+    return sha256("\n\n".join(parts))
+
+
+def auto_merge(flow):
+    """Absent means false. Anything but a JSON boolean is a configuration error."""
+    value = flow.get("auto_merge", False)
+    if not isinstance(value, bool):
+        raise ValueError("auto_merge must be true or false")
+    return value
 
 
 def section(body, title):

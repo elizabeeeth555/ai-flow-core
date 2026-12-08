@@ -1,0 +1,254 @@
+"""Issue gate, CI judgement and dispatcher transitions against an in-memory GitHub."""
+import datetime
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts")]
+import common  # noqa: E402
+import dispatcher  # noqa: E402
+import gates  # noqa: E402
+import gh_client  # noqa: E402
+import run_agent  # noqa: E402
+
+BOT = gh_client.BOT
+NOW = datetime.datetime(2026, 1, 1, 1, 0, tzinfo=datetime.timezone.utc)
+ISSUE = """## 目的
+x
+
+## 作業範囲
+- `calc.py`
+
+## 仕様IDと固定参照
+- 仕様ID：CALC-001
+- SPEC：`docs/SPEC.md` @ `{sha}`
+
+## 完了条件
+1. x
+
+## 対象外
+- x
+"""
+FLOW = {"central": {"sha": "c0"}, "forbidden_paths": [".github/*"], "spec_paths": ["docs/SPEC.md"],
+        "token_expires_on": None, "token_min_days_left": 14, "auto_merge": False,
+        "ci": {"workflow": "ci.yml", "context": "ci-status", "version": 2}}
+HEAD = "a" * 40
+
+
+def sh(*args, cwd):
+    return subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.repo = tempfile.mkdtemp()
+        os.makedirs(f"{self.repo}/docs")
+        os.makedirs(f"{self.repo}/.ai-flow/config")
+        os.makedirs(f"{self.repo}/.ai-flow/roles")
+        open(f"{self.repo}/docs/SPEC.md", "w").write("## CALC-001 x\n\ntext\n")
+        common.write_json(f"{self.repo}/.ai-flow/config/flow.yml", FLOW)
+        for role in ("implement", "fix"):
+            common.write_json(f"{self.repo}/.ai-flow/roles/{role}.yml", {"model_tier": "standard"})
+        sh("git", "init", "-q", "-b", "main", cwd=self.repo)
+        sh("git", "add", "-A", cwd=self.repo)
+        sh("git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "i", cwd=self.repo)
+        self.sha = sh("git", "rev-parse", "HEAD", cwd=self.repo)
+        self.issue = {"state": "open", "user": {"login": "o"}, "labels": [], "body": ISSUE.format(sha=self.sha)}
+        self.comments, self.dispatched, self.running = [], [], []
+        self.stage_runs, self.ci_runs, self.statuses = [], [], []
+        self.definition = "env:\n  AI_FLOW_CI_VERSION: 2\n"
+        self.pr = {"state": "open", "user": {"login": BOT}, "head": {"ref": "ai/issue-1", "sha": HEAD}}
+        fakes = {
+            "issue": lambda n: self.issue,
+            "comments": lambda n: [dict(c) for c in self.comments],
+            "comment": lambda n, b: self.post(b),
+            "edit_comment": lambda i, b: self.comments[i].update(body=b),
+            "add_label": lambda n, x: self.issue["labels"].append({"name": x}),
+            "remove_label": lambda n, x: self.issue["labels"].remove({"name": x}),
+            "open_issues_with": lambda x: self.running,
+            "dispatch_stage": lambda w, s, n: self.dispatched.append(s),
+            "workflow_runs": lambda w, q="": self.ci_runs if w == "ci.yml" else self.stage_runs,
+            "statuses": lambda s: self.statuses,
+            "pr": lambda n: self.pr,
+            "file_at": lambda p, r: self.definition,
+        }
+        patches = [mock.patch.object(gh_client, k, v) for k, v in fakes.items()]
+        patches.append(mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r"}))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def post(self, body, login=BOT):
+        self.comments.append({"id": len(self.comments), "login": login, "body": body,
+                              "created_at": "2026-01-01T00:00:00Z"})
+
+    def labels(self, *names):
+        self.issue["labels"] = [{"name": n} for n in names]
+
+    def names(self):
+        return sorted(x["name"] for x in self.issue["labels"])
+
+    def go(self, now=NOW):
+        return dispatcher.dispatch(1, f"{self.repo}/.ai-flow", self.repo, now)
+
+    def locked(self, *markers):
+        body = common.normalize_body(self.issue["body"])
+        self.post(common.lock_marker(self.sha, common.sha256(body), common.core_sha256(body), self.sha))
+        for m in markers:
+            self.post(common.marker(**m))
+        self.labels("flow:running")
+
+    def reasons(self):
+        return [c["body"].split("reason=")[1].split(" ")[0] for c in self.comments
+                if c["body"].startswith("<!-- ai-flow:stop")]
+
+
+class Gate(Base):
+    def check(self, **change):
+        return gates.issue_gate({**self.issue, **change}, FLOW, self.repo, "o")[0]
+
+    def test_pass_and_failures(self):
+        self.assertEqual(self.check(), [])
+        body = self.issue["body"]
+        self.assertIn("完了条件", self.check(body=body.replace("## 完了条件\n1. x\n", ""))[0])
+        self.assertIn("forbidden", self.check(body=body.replace("`calc.py`", "`.github/x.yml`"))[0])
+        self.assertIn("not on main", self.check(body=body.replace(self.sha, "b" * 40))[0])
+        self.assertIn("spec id", self.check(body=body.replace("CALC-001", "CALC-999"))[0])
+        self.assertIn("author", self.check(user={"login": "x"})[0])
+
+    def test_commit_off_main_is_rejected(self):
+        sh("git", "checkout", "-qb", "side", cwd=self.repo)
+        sh("git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "s", "--allow-empty",
+           cwd=self.repo)
+        side = sh("git", "rev-parse", "HEAD", cwd=self.repo)
+        issue = {**self.issue, "body": self.issue["body"].replace(self.sha, side)}
+        self.assertIn("not on main", gates.issue_gate(issue, FLOW, self.repo, "o", "main")[0][0])
+
+    def test_lock_comparison(self):
+        info = gates.issue_gate(self.issue, FLOW, self.repo, "o")[1]
+        lock = {"issue-sha256": info["issue_sha256"], "core-sha256": info["core_sha256"], "spec-sha": self.sha}
+        self.assertEqual(gates.lock_mismatches(lock, info), [])
+        self.assertEqual(len(gates.lock_mismatches({**lock, "spec-sha": "0"}, info)), 1)
+
+    def test_auto_merge_default(self):
+        self.assertFalse(common.auto_merge({}))
+        with self.assertRaises(ValueError):
+            common.auto_merge({"auto_merge": "false"})
+
+    def test_cannot_fix_needs_a_reason(self):
+        schema = json.load(open(f"{ROOT}/schemas/result-fix.schema.json"))
+        block = lambda d: "```json\n" + json.dumps({"summary": "s", "spec_status_updated": False, **d}) + "\n```"
+        self.assertEqual(run_agent.extract_payload(block({"outcome": "cannot_fix"}), schema)[1], "schema")
+        self.assertEqual(run_agent.extract_payload(block({"outcome": "maybe"}), schema)[1], "schema")
+        self.assertIsNone(run_agent.extract_payload(block({"outcome": "cannot_fix", "reason": "r"}), schema)[1])
+
+
+class Transitions(Base):
+    def test_start(self):
+        self.labels("flow:start")
+        self.assertEqual(self.go(), "dispatch:implement:1")
+        self.assertEqual(self.names(), ["flow:running"])
+        self.assertEqual(self.dispatched, ["implement"])
+        self.assertEqual(len(common.parse_locks(self.comments)), 1)
+
+    def test_gate_failure_stops_without_lock(self):
+        self.issue["body"] = self.issue["body"].replace("## 完了条件\n1. x\n", "")
+        self.labels("flow:start")
+        self.assertEqual(self.go(), "stop:issue_gate")
+        self.assertEqual(self.names(), ["needs-human"])
+        self.assertEqual((self.dispatched, common.parse_locks(self.comments)), ([], []))
+        self.assertEqual(self.go(), "idle")
+
+    def test_queued_behind_another(self):
+        self.running = [9]
+        self.labels("flow:start")
+        self.assertEqual(self.go(), "queued")
+        self.assertEqual(self.names(), ["flow:queued"])
+
+    def test_untouched_issue(self):
+        self.assertEqual(self.go(), "ignore")
+        self.assertEqual(self.comments, [])
+
+    def test_failed_rounds_are_consumed(self):
+        self.locked({"name": "implement", "status": "started", "round": 1},
+                    {"name": "implement", "status": "done", "result": "test_fail"},
+                    {"name": "fix", "status": "started", "round": 2},
+                    {"name": "fix", "status": "failed", "result": "empty_diff"},
+                    {"name": "fix", "status": "started", "round": 3},
+                    {"name": "fix", "status": "done", "result": "test_fail"})
+        self.assertEqual(self.go(), "stop:test_fail")
+        self.assertEqual(self.dispatched, [])
+
+    def test_test_fail_starts_fix(self):
+        self.locked({"name": "implement", "status": "started", "round": 1},
+                    {"name": "implement", "status": "done", "result": "test_fail"})
+        self.assertEqual(self.go(), "dispatch:fix:2")
+        self.assertEqual(self.go(), "wait")  # idempotent: the started marker is now last
+        self.assertEqual(self.dispatched, ["fix"])
+
+    def test_stop_results(self):
+        for status, result, want in (("done", "cannot_fix", "cannot_fix"), ("failed", "empty_diff", "empty_diff"),
+                                     ("failed", "quota", "quota"), ("failed", "issue_closed", "error"),
+                                     ("done", "surprise", "error")):
+            self.comments = []
+            self.locked({"name": "implement", "status": "started", "round": 1},
+                        {"name": "implement", "status": status, "result": result})
+            self.assertEqual(self.go(), f"stop:{want}", result)
+        self.assertEqual(self.dispatched, [])
+
+    def test_stall(self):
+        self.locked({"name": "implement", "status": "started", "round": 1})
+        self.assertEqual(self.go(), "wait")
+        self.stage_runs = [{"status": "in_progress", "display_title": "ai-flow-stage implement #1"}]
+        self.assertEqual(self.go(NOW + datetime.timedelta(hours=9)), "wait")
+        self.stage_runs = []
+        self.assertEqual(self.go(NOW + datetime.timedelta(hours=9)), "stop:stalled")
+
+    def test_await_review(self):
+        self.locked({"name": "implement", "status": "started", "round": 1},
+                    {"name": "implement", "status": "done", "result": "ok", "head": HEAD, "pr": 7})
+        run = {"id": 5, "head_sha": HEAD, "head_branch": "ai/issue-1", "event": "workflow_dispatch",
+               "status": "in_progress", "triggering_actor": {"login": BOT}}
+        self.ci_runs = [run]
+        status = lambda state, run_id=5, login=BOT: {"context": "ci-status", "state": state, "creator": {"login": login},
+                                                     "target_url": f"https://x/actions/runs/{run_id}"}
+        self.assertEqual(self.go(), "await_review:pending")
+        run["status"] = "completed"
+        self.statuses = [status("success", 4), status("success", login="someone")]
+        self.assertEqual(self.go(), "await_review:unconfirmed")
+        self.statuses = [status("failure")]
+        self.assertEqual(self.go(), "await_review:failure")
+        self.statuses = [status("success")]
+        self.assertEqual(self.go(NOW + datetime.timedelta(days=3)), "await_review:success")  # waiting is not a stall
+        self.assertEqual(self.names(), ["flow:running"])
+        self.assertEqual(sum(c["body"].startswith("<!-- ai-flow:status") for c in self.comments), 1)
+        self.definition = "env:\n  AI_FLOW_CI_VERSION: 1\n"
+        self.assertEqual(self.go(), "stop:yaml_mismatch")
+
+    def test_inconsistent_and_hash(self):
+        self.labels("flow:running", "needs-human")
+        self.assertEqual(self.go(), "stop:inconsistent")
+        self.comments = []
+        self.locked()
+        self.post(common.lock_marker("x", "y", "z", "w"), login="someone")
+        self.assertEqual(self.go(), "stop:inconsistent")
+        self.comments = []
+        self.locked({"name": "implement", "status": "started", "round": 1})
+        self.issue["body"] += "\nedited"
+        self.assertEqual(self.go(), "stop:hash_mismatch")
+
+    def test_unexpected_exception_stops(self):
+        self.locked({"name": "implement", "status": "started", "round": 1})
+        with mock.patch.object(gh_client, "workflow_runs", side_effect=gh_client.GhError("boom")):
+            with self.assertRaises(gh_client.GhError):
+                self.go()
+        self.assertEqual((self.names(), self.reasons()), (["needs-human"], ["error"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

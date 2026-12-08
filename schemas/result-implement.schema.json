@@ -1,9 +1,11 @@
 {
   "type": "object",
-  "required": ["summary", "spec_status_updated"],
+  "required": ["outcome", "summary", "spec_status_updated"],
   "additionalProperties": false,
   "properties": {
+    "outcome": {"type": "string", "enum": ["done", "cannot_fix"]},
     "summary": {"type": "string"},
+    "reason": {"type": "string"},
     "spec_status_updated": {"type": "boolean"}
   }
 }

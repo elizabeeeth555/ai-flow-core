@@ -43,7 +43,7 @@ def publish(args):
     if (stage, issue) != (args.stage, args.issue):
         raise RuntimeError("artifact does not belong to this run")
     base = {"name": stage, "round": meta["round"], "tier": (result.get("agent") or {}).get("tier"),
-            "run_id": os.environ.get("GITHUB_RUN_ID"), "flow_sha": os.environ.get("GITHUB_SHA"),
+            "run_id": os.environ.get("GITHUB_RUN_ID"), "flow_sha": os.environ.get("AI_FLOW_SHA") or os.environ.get("GITHUB_SHA"),
             "central_sha": flow["central"]["sha"], "issue_sha256": meta.get("issue_sha256"), "cause": meta.get("cause")}
     record = "<details><summary>result.json</summary>\n\n" + common.fenced(
         json.dumps({k: result.get(k) for k in ("status", "detail", "agent", "metrics", "inputs", "payload")},
@@ -57,6 +57,10 @@ def publish(args):
 
     if gh_client.issue(issue)["state"] != "open":
         return finish("failed", "issue_closed")
+    if result["status"] == "cannot_fix":
+        why = (result.get("payload") or {}).get("reason", "")
+        return finish("done", "cannot_fix", "直せないという報告です。変更は反映していません。\n\n"
+                      + common.fenced(common.clip(why, 4000)))
     if result["status"] != "ok":
         tail = read_text(f"{args.artifacts}/raw.log")[-3000:]
         return finish("failed", result["status"], f"detail: `{common.defang(str(result.get('detail')))}`\n\n"
@@ -80,7 +84,8 @@ def publish(args):
 
     violations, notes = gates.scope(changes, meta["allowed"], flow["forbidden_paths"], flow["spec_paths"], old, new)
     if violations:
-        return finish("failed", "scope", common.fenced("\n".join(violations)))
+        code = "forbidden_path" if any(v.startswith("forbidden") for v in violations) else "scope"
+        return finish("failed", code, common.fenced("\n".join(violations)))
 
     git(["commit", "-m", f"ai-flow: {stage} for #{issue} (round {meta['round']})"], args.workdir)
     git(["push", "origin", f"HEAD:refs/heads/{branch}"], args.workdir)

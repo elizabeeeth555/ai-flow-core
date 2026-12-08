@@ -19,7 +19,16 @@ from adapters import claude_code  # noqa: E402
 
 TOKEN = "dummy-oauth-selftest-0123456789"
 SPEC = "# SPEC\n\n## CALC-001 sub\n\ntext\n\n<!-- impl-status:start -->\n未実装\n<!-- impl-status:end -->\n"
-ISSUE = """## 作業範囲
+ISSUE = """## 目的
+x
+
+## 完了条件
+1. x
+
+## 対象外
+- x
+
+## 作業範囲
 - `calc.py`
 - `docs/SPEC.md`（状態欄のみ）
 
@@ -27,7 +36,8 @@ ISSUE = """## 作業範囲
 - 仕様ID：CALC-001
 - SPEC：`docs/SPEC.md` @ `{sha}`
 """
-BLOCK = '```json\n{"summary": "s", "spec_status_updated": true}\n```'
+BLOCK = '```json\n{"outcome": "done", "summary": "s", "spec_status_updated": true}\n```'
+CANNOT = '```json\n{"outcome": "cannot_fix", "summary": "s", "reason": "tests contradict", "spec_status_updated": false}\n```'
 
 
 class Units(unittest.TestCase):
@@ -107,6 +117,9 @@ class EndToEnd(unittest.TestCase):
                    mock.patch.object(gh_client, "issue", lambda n: {"state": "open", "title": "t", "user": {"login": "o"},
                                                                    "body": ISSUE.format(sha=self.sha)}),
                    mock.patch.object(gh_client, "bot_comments", lambda n: list(self.comments)),
+                   mock.patch.object(gh_client, "comments", lambda n: [
+                       {"id": i, "login": gh_client.BOT, "body": b, "created_at": "2026-01-01T00:00:00Z"}
+                       for i, b in enumerate(self.comments)]),
                    mock.patch.object(gh_client, "comment", lambda n, b: self.comments.append(b)),
                    mock.patch.object(gh_client, "find_pr", lambda b: None),
                    mock.patch.object(gh_client, "create_pr", lambda *a: 7),
@@ -116,6 +129,13 @@ class EndToEnd(unittest.TestCase):
             self.addCleanup(p.stop)
         os.environ.pop("GITHUB_OUTPUT", None)
 
+    def start(self, stage, round_):
+        """What the dispatcher writes before it dispatches a stage."""
+        if not any(c.startswith("<!-- ai-flow:lock") for c in self.comments):
+            body = ISSUE.format(sha=self.sha)
+            self.comments.append(common.lock_marker(self.sha, common.sha256(body), common.core_sha256(body), self.sha))
+        self.comments.append(common.marker(name=stage, status="started", round=round_))
+
     def fake_cli(self, body):
         path = f"{self.d}/claude"
         guard = "if '--version' in sys.argv:\n    print('0.0.0'); sys.exit(0)"
@@ -124,6 +144,8 @@ class EndToEnd(unittest.TestCase):
         return path
 
     def stage(self, stage, cli, workdir):
+        rounds = sum("status=started" in c for c in self.comments)
+        self.start(stage, rounds + 1)
         run = tempfile.mkdtemp(dir=self.d)
         common_args = ["--stage", stage, "--issue", "1", "--config", self.cfg, "--workdir", workdir, "--run-dir", run]
         run_stage.main(["prepare", *common_args, "--config-repo", workdir])
@@ -148,7 +170,7 @@ class EndToEnd(unittest.TestCase):
         cli = self.fake_cli("open('calc.py','a').write('def subtract(a, b):\\n    return a + b\\n')\n" + self.OK)
         self.assertEqual(self.do_publish(self.stage("implement", cli, self.work), "implement"), 0)
         self.assertIn("result=test_fail", self.comments[-1])
-        self.assertTrue(self.comments[0].startswith("<!-- ai-flow:test-log"))
+        self.assertTrue(self.comments[-2].startswith("<!-- ai-flow:test-log"))
         for repo in (self.work, self.pub):
             sh("git", "fetch", "-q", "origin", cwd=repo)
             sh("git", "checkout", "-qf", "-B", "ai/issue-1", "origin/ai/issue-1", cwd=repo)
@@ -159,6 +181,20 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.do_publish(run, "fix"), 0)
         self.assertIn("result=ok", self.comments[-1])
         self.assertIn("round=2", self.comments[-1])
+
+    def test_cannot_fix_is_not_applied(self):
+        cli = self.fake_cli("open('calc.py','a').write('x = 1\\n')\n" + self.OK.replace(repr(BLOCK), repr(CANNOT)))
+        run = self.stage("implement", cli, self.work)
+        self.assertEqual(open(f"{run}/out/patch.diff", "rb").read(), b"")
+        self.assertEqual(self.do_publish(run, "implement"), 0)
+        self.assertIn("status=done result=cannot_fix", self.comments[-1])
+        self.assertIn("tests contradict", self.comments[-1])
+
+    def test_stage_needs_the_dispatcher(self):
+        run = tempfile.mkdtemp(dir=self.d)
+        run_stage.main(["prepare", "--stage", "implement", "--issue", "1", "--config", self.cfg,
+                        "--workdir", self.work, "--run-dir", run, "--config-repo", self.work])
+        self.assertIn("dispatcher has not started", open(f"{run}/out/result.json").read())
 
     def test_error_is_recorded_and_token_redacted(self):
         cli = self.fake_cli("t=os.environ['CLAUDE_CODE_OAUTH_TOKEN']; print('leak', t, file=sys.stderr)\n"
