@@ -73,7 +73,7 @@ def review_findings(pr, head):
              if m.get("verdict") == "needs-fix" and (head is None or m.get("reviewed-sha") == head)]
     if head is None and found:
         found = [m for m in found if m["reviewed-sha"] == found[-1]["reviewed-sha"]]
-    return "\n\n".join(m["_body"].split("\n", 1)[1] for m in found)
+    return "\n\n".join(common.strip_post_tag(m["_body"]).split("\n", 1)[1] for m in found)
 
 
 def prepare(args):
@@ -162,7 +162,7 @@ def prepare(args):
         elif cause != "ci" and done[-1].get("test") == "fail":
             for body_ in reversed(gh_client.bot_comments(args.issue)):
                 if body_.startswith("<!-- ai-flow:test-log"):
-                    log, source = body_.split("\n", 1)[1], "test"
+                    log, source = common.strip_post_tag(body_).split("\n", 1)[1], "test"
                     break
         if log is None and source != "review":
             log = gh_client.failed_ci_log(flow["ci"]["workflow"], base_sha)

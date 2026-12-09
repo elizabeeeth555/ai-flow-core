@@ -30,6 +30,14 @@ def redact(text, secrets):
     return TOKEN_SHAPE.sub(lambda m: f"[REDACTED len={len(m.group(0))}]", text)
 
 
+# Hidden last line that identifies one comment post, so that a post can be looked up before posting it again.
+POST_TAG = re.compile(r"\n*<!-- ai-flow:post id=[0-9a-f]+ -->\s*\Z")
+
+
+def strip_post_tag(body):
+    return POST_TAG.sub("", body)
+
+
 def defang(text):
     """Untrusted text posted by the bot must not be able to forge a marker comment."""
     return text.replace("<!--", "<!- -")

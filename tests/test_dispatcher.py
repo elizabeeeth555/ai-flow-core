@@ -69,6 +69,8 @@ class Base(unittest.TestCase):
             "comment": lambda n, b: self.post(b),
             "edit_comment": lambda i, b: self.comments[i].update(body=b),
             "add_label": lambda n, x: self.issue["labels"].append({"name": x}),
+            "set_labels": lambda n, xs: self.issue.update(labels=[{"name": x} for x in xs]),
+            "bot_comments": lambda n: [c["body"] for c in self.comments if c["login"] == BOT],
             "remove_label": lambda n, x: self.issue["labels"].remove({"name": x}),
             "open_issues_with": lambda x: self.running,
             "dispatch_stage": lambda w, s, n: self.dispatched.append(s),

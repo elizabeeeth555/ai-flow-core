@@ -98,7 +98,13 @@ def stage(issue, flow, repo_dir):
              "merged": f"GO：PR #{facts['pr']} をマージしました。",
              "strict": f"重大な変更を含むため自動マージしません。PR #{facts['pr']} を確認してマージしてください。",
              "ci_pending": "CI の結果がまだ確定していません。"}.get(result, f"NO-GO：PR #{facts['pr']}")
-    gh_client.comment(issue, f"{marker}\n**merge** `{result}`\n\n{title}\n\n対象 head `{facts['head'][:7]}`\n\n{table(checks)}")
+    try:
+        gh_client.comment(issue, f"{marker}\n**merge** `{result}`\n\n{title}\n\n対象 head `{facts['head'][:7]}`\n\n{table(checks)}")
+    except gh_client.GhError as e:
+        if result != "merged":
+            raise
+        # Failing the job would record `workflow_failed` on merged work. The dispatcher reads the PR instead.
+        print(f"::warning::PR #{facts['pr']} is merged but the marker was not written: {common.one_line(e)}")
     print(f"stage result={result}")
     return 0
 

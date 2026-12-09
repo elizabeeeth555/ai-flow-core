@@ -30,10 +30,13 @@ class Dispatcher:
         self.flow = common.load_config(f"{config_dir}/config/flow.yml")  # main
         self.config_dir = config_dir
         self.now = now or datetime.datetime.now(datetime.timezone.utc)
+        self.writable = False  # may an unexpected failure be recorded as `error` on this Issue?
+        self.stopping = None  # the stop that has been decided, once there is one
 
     # ------------------------------------------------------------ reading
 
     def load(self):
+        self.writable = False
         self.issue = gh_client.issue(self.number)
         self.labels = {x["name"] for x in self.issue.get("labels", [])}
         self.comments = gh_client.comments(self.number)
@@ -47,6 +50,10 @@ class Dispatcher:
         since = [c["body"] for c in self.comments[reset + 1:] if c["login"] == gh_client.BOT]
         self.rounds = sum(1 for m in common.parse_markers(since)
                           if m.get("status") == "started" and m.get("name") in ("implement", "fix"))
+        engaged = (self.labels & {"flow:queued", "flow:running", "flow:start", "flow:resume"}
+                   or self.markers or common.parse_locks(self.comments))
+        self.writable = bool(engaged and self.issue["state"] == "open" and "pull_request" not in self.issue
+                             and not self.labels & {"needs-human", "flow:done"})
 
     def config_sha(self, lock):
         """The commit whose .ai-flow/ the stages use: the lock's flow-sha. Locks taken before the review stage
@@ -65,14 +72,13 @@ class Dispatcher:
 
     # ------------------------------------------------------------ writing
 
-    def set_state(self, label):
-        for old in STATE_LABELS:
-            if old != label and old in self.labels:
-                gh_client.remove_label(self.number, old)
-                self.labels.discard(old)
-        if label and label not in self.labels:
-            gh_client.add_label(self.number, label)
-            self.labels.add(label)
+    def set_state(self, label, drop=()):
+        """Replace the state label in one call, on labels read just before (people may have added some)."""
+        current = {x["name"] for x in gh_client.issue(self.number).get("labels", [])}
+        wanted = (current - set(STATE_LABELS) - set(drop)) | {label}
+        if wanted != current:
+            gh_client.set_labels(self.number, sorted(wanted))
+        self.labels = wanted
 
     def drop(self, label):
         if label in self.labels:
@@ -80,26 +86,44 @@ class Dispatcher:
             self.labels.discard(label)
 
     def status(self, text):
-        """One status comment, overwritten on every change (no notification)."""
+        """One status comment, overwritten on every change (no notification). Display only: failing to write it
+        is a warning, never a reason to stop."""
         run = os.environ.get("GITHUB_RUN_ID")
         link = f"\n\n[dispatcher run](https://github.com/{gh_client.repo()}/actions/runs/{run})" if run else ""
         body = f"{STATUS_HEAD}\n**ai-flow 状態**：{text}{link}"
         old = next((c for c in self.comments if c["login"] == gh_client.BOT and c["body"].startswith(STATUS_HEAD)), None)
-        if old is None:
-            gh_client.comment(self.number, body)
-        elif old["body"].split("\n\n[dispatcher")[0] != body.split("\n\n[dispatcher")[0]:
-            gh_client.edit_comment(old["id"], body)
+        shown = lambda b: common.strip_post_tag(b).split("\n\n[dispatcher")[0]
+        try:
+            if old is None:
+                gh_client.comment(self.number, body)
+            elif shown(old["body"]) != shown(body):
+                gh_client.edit_comment(old["id"], body)
+        except gh_client.GhError as e:
+            print(f"::warning::status comment not updated: {common.one_line(e)}")
         print(f"status: {text}")
 
     def stop(self, reason, details=""):
-        """needs-human. A new comment is posted so that GitHub notifies."""
-        self.set_state("needs-human")
-        self.drop("flow:start")
-        extra = f"\n\n{common.fenced(details)}" if details else ""
-        gh_client.comment(self.number, f"<!-- ai-flow:stop reason={reason} -->\n"
-                                       f"**停止** `reason={reason}`。内容を確認してください。{extra}")
-        self.status(f"停止 `reason={reason}`")
+        """needs-human. The decision is held first, so that a failure on the way cannot replace its reason."""
+        self.stopping = {"reason": reason, "details": details, "tag": gh_client.tagged(""), "posted": False}
+        self.finish_stop()
         return f"stop:{reason}"
+
+    def finish_stop(self, failure=""):
+        """Stop comment (the record of the reason), then labels, then status. Safe to run again after a failure.
+        A new comment is posted so that GitHub notifies."""
+        held = self.stopping
+        reason = held["reason"]
+        if not held["posted"] and failure:  # the failed attempt may have created the comment
+            held["posted"] = any(held["tag"].strip() in b for b in gh_client.bot_comments(self.number))
+        if not held["posted"]:
+            details = "\n".join(x for x in (held["details"], failure) if x)
+            extra = f"\n\n{common.fenced(details)}" if details else ""
+            gh_client.comment(self.number, f"<!-- ai-flow:stop reason={reason} -->\n"
+                                           f"**停止** `reason={reason}`。内容を確認してください。{extra}{held['tag']}")
+            held["posted"] = True
+        self.set_state("needs-human", drop=("flow:start",))
+        note = f"\n\n停止処理の途中でエラーがありました：{common.one_line(failure)}" if failure else ""
+        self.status(f"停止 `reason={reason}`{note}")
 
     # ------------------------------------------------------------ deciding
 
@@ -152,10 +176,9 @@ class Dispatcher:
 
     def accept(self):  # 1, 2
         failures, _ = self.gate()
-        self.drop("flow:start")
         if failures:
             return self.stop("issue_gate", "\n".join(failures))
-        self.set_state("flow:queued")
+        self.set_state("flow:queued", drop=("flow:start",))
         self.status("キュー投入")
         self.load()
         return self.start()
@@ -216,6 +239,10 @@ class Dispatcher:
         name, status, result = last.get("name"), last.get("status"), last.get("result")
         if name not in STAGES:
             return self.stop("error", f"unknown stage: {name}")
+        if name == "merge" and (status == "started" or result == "workflow_failed") and not self.stage_running():
+            merged = self.merged_without_marker(lock)
+            if merged:
+                return self.after_merge(merged, lock, None)
         if status == "started":
             if self.stage_running():
                 self.status(f"`{name}` を実行中")
@@ -246,6 +273,19 @@ class Dispatcher:
             return self.after_merge(last, lock, flow)
         return self.stop("error", f"cannot judge: stage={name} status={status} result={result}")
 
+    def merged_without_marker(self, lock):
+        """The merge stage may merge and then fail to record it. The PR itself says whether it was merged."""
+        started = next((m for m in reversed(self.markers)
+                        if m.get("name") == "merge" and m.get("status") == "started"), None)
+        if not started or not started.get("pr") or not common.auto_merge(self.locked_flow(lock)):
+            return None
+        writable, self.writable = self.writable, False  # unknown whether merged: do not record a failure
+        pr = gh_client.pr(started["pr"])
+        self.writable = writable
+        if pr.get("merged") and pr["head"]["sha"] == started.get("head"):
+            return {**started, "status": "done", "result": "merged"}
+        return None
+
     def fix(self, cause, reason, details, lock, flow, **extra):
         """A fix stage, unless the round budget (implement + fixes, failed ones included) is used up."""
         if self.rounds >= flow.get("max_rounds", 3):
@@ -257,7 +297,7 @@ class Dispatcher:
     def open_findings(self, last):
         """Comments of the last review round, so that the stop comment shows what is still open."""
         found = common.parse_review_markers(gh_client.comments(last["pr"]), gh_client.BOT)
-        return "\n\n".join(m["_body"].split("\n", 1)[1] for m in found if m.get("reviewed-sha") == last.get("head"))
+        return "\n\n".join(common.strip_post_tag(m["_body"]).split("\n", 1)[1] for m in found if m.get("reviewed-sha") == last.get("head"))
 
     def pipeline_pr(self, last):
         """(pr, failure). The PR must be ours and still at the commit the last stage saw."""
@@ -300,6 +340,7 @@ class Dispatcher:
     def after_merge(self, last, lock, flow):
         result, number = last.get("result"), last.get("pr")
         if result == "merged":
+            self.writable = False  # the work is done: a failure from here on fails the run, it is not `needs-human`
             gh_client.close_issue(self.number)
             self.set_state("flow:done")
             self.status(f"完了：PR #{number} をマージ")
@@ -330,11 +371,18 @@ def dispatch(number, config_dir, repo_dir, now=None):
     d = Dispatcher(number, config_dir, repo_dir, now)
     try:
         return d.run()
-    except Exception as e:  # cannot judge -> needs-human
-        d.labels = getattr(d, "labels", set())
-        d.comments = getattr(d, "comments", [])
-        d.stop("error", f"dispatcher failed: {type(e).__name__}: {common.redact(str(e), common.secret_values())[:800]}")
-        raise
+    except Exception as e:
+        note = f"dispatcher failed: {type(e).__name__}: {common.redact(str(e), common.secret_values())[:800]}"
+        try:
+            if d.stopping:  # already decided: complete that stop with its own reason
+                d.finish_stop(note)
+            elif d.writable:  # cannot judge -> needs-human
+                d.stop("error", note)
+            else:
+                print("::error::nothing written: the state was not read, or the Issue is not one to stop")
+        except Exception as again:
+            print(f"::error::could not complete the stop: {common.one_line(common.redact(str(again), common.secret_values()))}")
+        raise e
 
 
 def main(argv=None):
