@@ -13,14 +13,16 @@ The mode is one of the fixed names below; anything else exits non-zero. It sends
   review stage
     max-turns        ends with error_max_turns on a non-top model; on the top model returns an `ok` review
     max-turns-both   ends with error_max_turns on every model
-    review-needs-fix a `needs-fix` review with one must-fix finding on every round
+    review-needs-fix a `needs-fix` review with one must-fix finding on every round. Its implement and fix stages
+                     write a correct stubloop.py (tests pass; each fix changes a comment line), so that only the
+                     review keeps asking for fixes and the round budget runs out on `round_limit`
 """
 import json
 import os
 import re
 import sys
 
-IMPLEMENT_MODES = ("scope", "forbidden", "fail-loop", "bad-output")
+IMPLEMENT_MODES = ("scope", "forbidden", "fail-loop", "bad-output", "review-needs-fix")
 REVIEW_MODES = ("max-turns", "max-turns-both", "review-needs-fix")
 
 
@@ -54,6 +56,15 @@ def fail_loop():
     write("stubloop.py", f'"""STUB: a deterministic wrong implementation."""\n\n\ndef answer():\n    return {value}\n')
 
 
+def correct_loop():
+    """answer() = 42, plus a comment line that changes on every call, so that each fix is a non-empty patch."""
+    n = 1
+    if os.path.exists("stubloop.py"):
+        m = re.search(r"# revision (\d+)", open("stubloop.py", encoding="utf-8").read())
+        n = int(m.group(1)) + 1 if m else 1
+    write("stubloop.py", f'"""STUB: a correct implementation."""\n# revision {n}\n\n\ndef answer():\n    return 42\n')
+
+
 def main(argv):
     if len(argv) < 2:
         sys.exit("usage: stub_agent.py MODE STAGE [cli args]")
@@ -70,6 +81,8 @@ def main(argv):
             write(".ai-flow/stub-note.txt", "STUB: a change under a forbidden path\n")
         elif mode == "fail-loop":
             fail_loop()
+        elif mode == "review-needs-fix":
+            correct_loop()
         if mode == "bad-output":
             emit("STUB: there is no result block in this message")
         else:
