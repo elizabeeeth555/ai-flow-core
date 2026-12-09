@@ -21,6 +21,9 @@ STOP_RESULTS = ("scope", "forbidden_path", "head_moved", "empty_diff", "input_to
                 "output_invalid", "hash_mismatch", "token_expiring", "workflow_failed", "dispatch_failed",
                 "subreview_limit")
 STAGES = ("implement", "fix", "review", "merge")
+# Sandbox-only stand-ins for the agent CLI (scripts/stub_agent.py). The name comes from the entry workflow's own
+# `agent_stub` input, is checked against this list, and is then kept in the stage markers (written by the bot only).
+STUB_MODES = ("scope", "forbidden", "fail-loop", "bad-output", "max-turns", "max-turns-both", "review-needs-fix")
 
 
 class Dispatcher:
@@ -32,6 +35,7 @@ class Dispatcher:
         self.now = now or datetime.datetime.now(datetime.timezone.utc)
         self.writable = False  # may an unexpected failure be recorded as `error` on this Issue?
         self.stopping = None  # the stop that has been decided, once there is one
+        self.stub = None
 
     # ------------------------------------------------------------ reading
 
@@ -204,6 +208,8 @@ class Dispatcher:
         lock = common.lock_marker(head, info["issue_sha256"], info["core_sha256"], info["spec_sha"])
         gh_client.comment(self.number, f"{lock}\n開始時点を固定しました（flow-sha `{head[:7]}`）。")
         self.set_state("flow:running")
+        wanted = os.environ.get("AI_FLOW_STUB", "").strip()
+        self.stub = wanted if wanted in STUB_MODES else None  # fixed at the first stage, inherited afterwards
         return self.launch("implement", 1, {"flow-sha": head}, self.flow)
 
     def launch(self, stage, round_, lock, flow, **extra):
@@ -214,12 +220,14 @@ class Dispatcher:
         config = self.config_sha(lock)
         if config != lock["flow-sha"]:
             extra["config_sha"] = config
+        if self.stub:
+            extra["stub"] = self.stub
         marker = common.marker(name=stage, status="started", round=round_, flow_sha=lock["flow-sha"],
                                central_sha=flow["central"]["sha"], **extra)
         note = f"（tier {extra['tier']}）" if stage == "review" else ""
         gh_client.comment(self.number, f"{marker}\n**{stage}** round {round_} を開始します{note}。")
         try:
-            gh_client.dispatch_stage(STAGE_WORKFLOW, stage, self.number)
+            gh_client.dispatch_stage(STAGE_WORKFLOW, stage, self.number, self.stub)
         except gh_client.GhError as e:
             return self.stop("dispatch_failed", str(e))
         self.status(f"`{stage}` round {round_} を実行中")
@@ -236,6 +244,7 @@ class Dispatcher:
         if not self.markers:
             return self.stop("inconsistent", "running without any stage marker")
         last = self.markers[-1]
+        self.stub = next((m["stub"] for m in self.markers if m.get("stub") in STUB_MODES), None)
         name, status, result = last.get("name"), last.get("status"), last.get("result")
         if name not in STAGES:
             return self.stop("error", f"unknown stage: {name}")

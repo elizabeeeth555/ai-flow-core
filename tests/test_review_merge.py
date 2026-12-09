@@ -317,6 +317,21 @@ class SubReview(Repo):
         with self.assertRaises(ValueError):
             common.check_families({}, {"family": "claude"})
 
+    def test_model_lineage_overlap_is_rejected(self):
+        agent = {"family": "claude", "models": {"standard": "claude-sonnet-5-5", "top": "claude-opus-5-5"}}
+        ok = {"subreview": {"family": "openai-gpt", "model": "gpt-6-luna"}}
+        common.check_families(ok, agent)  # the real configuration
+        # the label says another family, the model is the reviewer's own
+        with self.assertRaises(ValueError) as e:
+            common.check_families({"subreview": {"family": "openai-gpt", "model": "claude-opus-5-5"}}, agent)
+        self.assertIn("lineage", str(e.exception))
+        # the label differs only in form
+        with self.assertRaises(ValueError):
+            common.check_families({"subreview": {"family": "claude-2", "model": "gpt-6-luna"}}, agent)
+        # an agent whose model ids contradict its own family label
+        with self.assertRaises(ValueError):
+            common.check_families(ok, {"family": "claude", "models": {"standard": "gpt-6-mini"}})
+
 
 class Review(unittest.TestCase):
     schema = json.load(open(f"{ROOT}/schemas/result-review.schema.json"))

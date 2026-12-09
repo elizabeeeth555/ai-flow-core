@@ -173,10 +173,12 @@ def open_issues_with(label):
                   ".[] | .number")
 
 
-def dispatch_stage(workflow, stage, issue):
-    """Stages always run the definition on main."""
+def dispatch_stage(workflow, stage, issue, stub=None):
+    """Stages always run the definition on main. `stub` (sandbox tests only) is an allowlisted name that the
+    dispatcher took from its own workflow input; it is never read from an Issue."""
     title = f"ai-flow-stage {stage} #{int(issue)}"
-    _dispatch(workflow, ["--ref", "main", "-f", f"stage={stage}", "-f", f"issue={int(issue)}"],
+    extra = ["-f", f"agent_stub={stub}"] if stub else []
+    _dispatch(workflow, ["--ref", "main", "-f", f"stage={stage}", "-f", f"issue={int(issue)}", *extra],
               lambda r: r["display_title"] == title)
 
 

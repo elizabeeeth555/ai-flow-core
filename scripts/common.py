@@ -153,9 +153,19 @@ def parse_review_markers(comments, bot):
 
 def check_families(flow, agent):
     """The reviewer and the sub-reviewer must be different model families (design 5.11)."""
-    mine, other = agent.get("family"), (flow.get("subreview") or {}).get("family")
+    sub = flow.get("subreview") or {}
+    mine, other = agent.get("family"), sub.get("family")
     if not mine or not other or mine == other:
         raise ValueError(f"review and sub-review families must be set and different: {mine!r} / {other!r}")
+    # The declared family is only a label. The model ids say what actually runs: the lineage is the part before
+    # the first "-" (claude-opus-5-5 -> claude, gpt-6-luna -> gpt), taken from the families and the models.
+    lineage = lambda name: str(name).lower().split("-")[0]
+    reviewer = {lineage(mine), *(lineage(m) for m in (agent.get("models") or {}).values())}
+    sub_models = [sub["model"]] if sub.get("model") else []
+    overlap = reviewer & {lineage(other), *(lineage(m) for m in sub_models)}
+    if overlap:
+        raise ValueError(f"review and sub-review share a model lineage ({', '.join(sorted(overlap))}): "
+                         f"family {mine!r} / {other!r}, sub-review model {sub.get('model')!r}")
 
 
 def one_line(text):

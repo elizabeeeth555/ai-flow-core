@@ -59,7 +59,7 @@ class Base(unittest.TestCase):
         sh("git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "i", cwd=self.repo)
         self.sha = sh("git", "rev-parse", "HEAD", cwd=self.repo)
         self.issue = {"state": "open", "user": {"login": "o"}, "labels": [], "body": ISSUE.format(sha=self.sha)}
-        self.comments, self.dispatched, self.running = [], [], []
+        self.comments, self.dispatched, self.running, self.stubs = [], [], [], []
         self.stage_runs, self.ci_runs, self.statuses = [], [], []
         self.definition = "env:\n  AI_FLOW_CI_VERSION: 2\n"
         self.pr = {"state": "open", "user": {"login": BOT}, "head": {"ref": "ai/issue-1", "sha": HEAD}}
@@ -73,7 +73,7 @@ class Base(unittest.TestCase):
             "bot_comments": lambda n: [c["body"] for c in self.comments if c["login"] == BOT],
             "remove_label": lambda n, x: self.issue["labels"].remove({"name": x}),
             "open_issues_with": lambda x: self.running,
-            "dispatch_stage": lambda w, s, n: self.dispatched.append(s),
+            "dispatch_stage": lambda w, s, n, stub=None: (self.dispatched.append(s), self.stubs.append(stub)),
             "workflow_runs": lambda w, q="": self.ci_runs if w == "ci.yml" else self.stage_runs,
             "statuses": lambda s: self.statuses,
             "pr": lambda n: self.pr,
@@ -157,6 +157,27 @@ class Transitions(Base):
         self.assertEqual(self.names(), ["flow:running"])
         self.assertEqual(self.dispatched, ["implement"])
         self.assertEqual(len(common.parse_locks(self.comments)), 1)
+
+    def test_stub_is_fixed_at_the_first_stage_and_inherited(self):
+        with mock.patch.dict(os.environ, {"AI_FLOW_STUB": "fail-loop"}):
+            self.labels("flow:start")
+            self.assertEqual(self.go(), "dispatch:implement:1")
+        self.assertIn("stub=fail-loop", self.comments[-1]["body"].split("\n")[0])
+        self.post(common.marker(name="implement", status="done", result="test_fail"))
+        with mock.patch.dict(os.environ, {"AI_FLOW_STUB": "scope"}):  # a later input cannot change it
+            self.assertEqual(self.go(), "dispatch:fix:2")
+        self.assertEqual(self.stubs, ["fail-loop", "fail-loop"])
+
+    def test_stub_is_never_taken_from_the_issue_or_unknown_names(self):
+        self.issue["body"] += "\nagent_stub=scope stub=scope\n"
+        self.labels("flow:start", "stub:scope")
+        self.assertEqual(self.go(), "dispatch:implement:1")
+        self.assertEqual(self.stubs, [None])
+        self.comments, self.dispatched, self.stubs = [], [], []
+        self.labels("flow:start")
+        with mock.patch.dict(os.environ, {"AI_FLOW_STUB": "../../bin/sh"}):
+            self.assertEqual(self.go(), "dispatch:implement:1")
+        self.assertEqual(self.stubs, [None])
 
     def test_gate_failure_stops_without_lock(self):
         self.issue["body"] = self.issue["body"].replace("## 完了条件\n1. x\n", "")
