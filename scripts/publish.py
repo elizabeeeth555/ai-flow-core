@@ -35,6 +35,41 @@ def run_url():
     return f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{gh_client.repo()}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '0')}"
 
 
+def publish_review(args, meta, result, base, finish):
+    """Post the review in REVIEW_FORMAT, combine it with the sub-review and write the stage marker."""
+    head, pr, round_ = meta["head"], int(meta["pr"]), meta["round"]
+    if gh_client.pr(pr)["head"]["sha"] != head:
+        return finish("failed", "head_moved", "the PR head moved during the review")
+    sub = json.load(open(args.subreview))
+    payload = result["payload"]
+    if any(f["severity"] == "must-fix" for f in payload["findings"]):
+        payload["verdict"] = "needs-fix"  # contradictions go to the stricter side
+    agent = result.get("agent") or {}
+    marker = (f"<!-- ai-flow:review role=review agent={agent.get('name')} tier={agent.get('tier')} round={round_} "
+              f"verdict={payload['verdict']} confidence={payload['confidence']} unverified={len(payload['unverified'])} "
+              f"reviewed-sha={head} flow-sha={base['flow_sha']} -->")
+    gh_client.comment(pr, f"{marker}\n" + common.review_comment("Claude Code", head, payload, meta.get("rereview")))
+
+    verdicts = [(payload["verdict"], len(payload["unverified"]))]
+    if sub["status"] == "ok":
+        verdicts.append((sub["verdict"], sub["unverified"]))
+    note = {"not_required": "サブレビュー：発動条件に当たらない",
+            "ok": f"サブレビュー（{sub.get('model')}）：{sub.get('verdict')}",
+            "error": f"サブレビューなしで進めました（{common.one_line(sub.get('note', ''))}）",
+            "limit": "サブレビュー：月の呼び出し回数上限", "input_too_large": "サブレビュー：入力が上限超過"}[sub["status"]]
+    extra = (f"PR #{pr} / レビュー：{payload['verdict']}（tier {agent.get('tier')}）/ {note}"
+             + (f" / 発動理由：{', '.join(sub['reasons'])}" if sub.get("reasons") else ""))
+    fields = {"head": head, "pr": pr, "subreview_status": sub["status"]}
+    if sub["status"] in ("limit", "input_too_large"):
+        code = "subreview_limit" if sub["status"] == "limit" else "input_too_large"
+        return finish("failed", code, extra, **fields)
+    if any(v == "needs-fix" for v, _ in verdicts):
+        return finish("done", "needs_fix", extra, **fields)
+    if any(n for _, n in verdicts):
+        return finish("failed", "review_unverified", extra, **fields)
+    return finish("done", "ok", extra, **fields)
+
+
 def publish(args):
     flow = common.load_config(f"{args.config}/config/flow.yml")
     meta = json.load(open(f"{args.artifacts}/meta.json"))
@@ -44,7 +79,8 @@ def publish(args):
         raise RuntimeError("artifact does not belong to this run")
     base = {"name": stage, "round": meta["round"], "tier": (result.get("agent") or {}).get("tier"),
             "run_id": os.environ.get("GITHUB_RUN_ID"), "flow_sha": os.environ.get("AI_FLOW_SHA") or os.environ.get("GITHUB_SHA"),
-            "central_sha": flow["central"]["sha"], "issue_sha256": meta.get("issue_sha256"), "cause": meta.get("cause")}
+            "central_sha": flow["central"]["sha"], "issue_sha256": meta.get("issue_sha256"), "cause": meta.get("cause"),
+            "config_sha": meta.get("config_sha")}
     record = "<details><summary>result.json</summary>\n\n" + common.fenced(
         json.dumps({k: result.get(k) for k in ("status", "detail", "agent", "metrics", "inputs", "payload")},
                    ensure_ascii=False, indent=1)) + "\n</details>"
@@ -65,6 +101,8 @@ def publish(args):
         tail = read_text(f"{args.artifacts}/raw.log")[-3000:]
         return finish("failed", result["status"], f"detail: `{common.defang(str(result.get('detail')))}`\n\n"
                       + (common.fenced(tail) if tail else ""))
+    if stage == "review":
+        return publish_review(args, meta, result, base, finish)
     patch = open(f"{args.artifacts}/patch.diff", "rb").read()
     if hashlib.sha256(patch).hexdigest() != args.patch_sha256:
         return finish("failed", "error", "patch hash mismatch")
@@ -115,9 +153,9 @@ def publish(args):
 
 def main(argv=None):
     p = argparse.ArgumentParser()
-    for name in ("config", "artifacts", "tests", "workdir", "base-sha", "patch-sha256"):
+    for name in ("config", "artifacts", "tests", "workdir", "base-sha", "patch-sha256", "subreview"):
         p.add_argument(f"--{name}", default="")
-    p.add_argument("--stage", required=True, choices=["implement", "fix"])
+    p.add_argument("--stage", required=True, choices=["implement", "fix", "review"])
     p.add_argument("--issue", required=True, type=int)
     return publish(p.parse_args(argv))
 

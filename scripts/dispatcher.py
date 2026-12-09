@@ -18,7 +18,9 @@ STAGE_WORKFLOW = "ai-flow-stage.yml"
 STATUS_HEAD = "<!-- ai-flow:status -->"
 # Result codes a stage may end with that always stop the issue (design 3 #11, #12, #27, #28).
 STOP_RESULTS = ("scope", "forbidden_path", "head_moved", "empty_diff", "input_too_large", "limit", "quota", "error",
-                "output_invalid", "hash_mismatch", "token_expiring", "workflow_failed", "dispatch_failed")
+                "output_invalid", "hash_mismatch", "token_expiring", "workflow_failed", "dispatch_failed",
+                "subreview_limit")
+STAGES = ("implement", "fix", "review", "merge")
 
 
 class Dispatcher:
@@ -46,9 +48,17 @@ class Dispatcher:
         self.rounds = sum(1 for m in common.parse_markers(since)
                           if m.get("status") == "started" and m.get("name") in ("implement", "fix"))
 
+    def config_sha(self, lock):
+        """The commit whose .ai-flow/ the stages use: the lock's flow-sha. Locks taken before the review stage
+        existed have no roles/review.yml there and use main instead (ai-flow-stage.yml applies the same rule)."""
+        found = gates._git(self.repo_dir, "cat-file", "-e", f"{lock['flow-sha']}:.ai-flow/roles/review.yml")
+        if found.returncode == 0:
+            return lock["flow-sha"]
+        return gates._git(self.repo_dir, "rev-parse", "HEAD").stdout.strip()
+
     def locked_flow(self, lock):
-        """flow.yml as of the lock's flow-sha."""
-        p = gates._git(self.repo_dir, "show", f"{lock['flow-sha']}:.ai-flow/config/flow.yml")
+        """flow.yml as of config_sha."""
+        p = gates._git(self.repo_dir, "show", f"{self.config_sha(lock)}:.ai-flow/config/flow.yml")
         if p.returncode != 0:
             raise RuntimeError("cannot read flow.yml at the locked commit")
         return json.loads(p.stdout)
@@ -160,6 +170,8 @@ class Dispatcher:
             return self.stop("issue_gate", "\n".join(failures))
         try:
             common.auto_merge(self.flow)
+            if self.flow.get("subreview"):
+                common.check_families(self.flow, common.load_config(f"{self.config_dir}/agents/claude-code.yml"))
         except ValueError as e:
             return self.stop("config_invalid", str(e))
         expires = self.flow.get("token_expires_on")
@@ -171,12 +183,18 @@ class Dispatcher:
         self.set_state("flow:running")
         return self.launch("implement", 1, {"flow-sha": head}, self.flow)
 
-    def launch(self, stage, round_, lock, flow):
+    def launch(self, stage, round_, lock, flow, **extra):
         """Write the `started` marker (which assigns the round), then dispatch the stage on main."""
-        role = common.load_config(f"{self.config_dir}/roles/{stage}.yml")
-        marker = common.marker(name=stage, status="started", round=round_, tier=role["model_tier"],
-                               flow_sha=lock["flow-sha"], central_sha=flow["central"]["sha"])
-        gh_client.comment(self.number, f"{marker}\n**{stage}** round {round_} を開始します。")
+        if stage != "merge":  # the merge stage runs no agent
+            role = common.load_config(f"{self.config_dir}/roles/{stage}.yml")
+            extra.setdefault("tier", role["model_tier"])
+        config = self.config_sha(lock)
+        if config != lock["flow-sha"]:
+            extra["config_sha"] = config
+        marker = common.marker(name=stage, status="started", round=round_, flow_sha=lock["flow-sha"],
+                               central_sha=flow["central"]["sha"], **extra)
+        note = f"（tier {extra['tier']}）" if stage == "review" else ""
+        gh_client.comment(self.number, f"{marker}\n**{stage}** round {round_} を開始します{note}。")
         try:
             gh_client.dispatch_stage(STAGE_WORKFLOW, stage, self.number)
         except gh_client.GhError as e:
@@ -185,7 +203,7 @@ class Dispatcher:
         return f"dispatch:{stage}:{round_}"
 
     def stage_running(self):
-        titles = {f"ai-flow-stage {s} #{self.number}" for s in ("implement", "fix")}
+        titles = {f"ai-flow-stage {s} #{self.number}" for s in STAGES}
         return any(r["status"] != "completed" and r["display_title"] in titles
                    for r in gh_client.workflow_runs(STAGE_WORKFLOW))
 
@@ -196,7 +214,7 @@ class Dispatcher:
             return self.stop("inconsistent", "running without any stage marker")
         last = self.markers[-1]
         name, status, result = last.get("name"), last.get("status"), last.get("result")
-        if name not in ("implement", "fix"):
+        if name not in STAGES:
             return self.stop("error", f"unknown stage: {name}")
         if status == "started":
             if self.stage_running():
@@ -208,43 +226,104 @@ class Dispatcher:
             return "wait"
         if result == "cannot_fix" and status == "done":
             return self.stop("cannot_fix", "the agent reported that it cannot fix this; see the stage comment")
+        if result == "review_unverified" and status == "failed":
+            return self.stop("error", "detail=review_unverified: the review said OK but left things unverified; "
+                                      "see the review comment on the PR")
         if result in STOP_RESULTS and status == "failed":
             return self.stop(result)
-        if status == "done" and result == "test_fail":  # 9, 10
-            flow = self.locked_flow(lock)
-            if self.rounds >= flow.get("max_rounds", 3):
-                return self.stop("test_fail", f"tests still fail in round {self.rounds}")
-            if self.rounds < 1:
-                return self.stop("inconsistent", "a finished stage without a started marker")
-            return self.launch("fix", self.rounds + 1, lock, flow)
-        if status == "done" and result == "ok":
-            return self.await_review(last, self.locked_flow(lock))
+        if status != "done":
+            return self.stop("error", f"cannot judge: stage={name} status={status} result={result}")
+        flow = self.locked_flow(lock)
+        if name in ("implement", "fix") and result == "test_fail":  # 9, 10
+            return self.fix("test", "test_fail", f"tests still fail in round {self.rounds}", lock, flow)
+        if name in ("implement", "fix") and result == "ok":
+            return self.review(last, lock, flow)
+        if name == "review" and result == "needs_fix":  # 14, 15
+            return self.fix("review", "round_limit", self.open_findings(last), lock, flow)
+        if name == "review" and result == "ok":  # 13
+            return self.merge(last, lock, flow)
+        if name == "merge":
+            return self.after_merge(last, lock, flow)
         return self.stop("error", f"cannot judge: stage={name} status={status} result={result}")
 
-    def await_review(self, last, flow):
-        """The review stage does not exist yet: read the CI result of the PR head and wait."""
+    def fix(self, cause, reason, details, lock, flow, **extra):
+        """A fix stage, unless the round budget (implement + fixes, failed ones included) is used up."""
+        if self.rounds >= flow.get("max_rounds", 3):
+            return self.stop(reason, details)
+        if self.rounds < 1:
+            return self.stop("inconsistent", "a finished stage without a started marker")
+        return self.launch("fix", self.rounds + 1, lock, flow, cause=cause, **extra)
+
+    def open_findings(self, last):
+        """Comments of the last review round, so that the stop comment shows what is still open."""
+        found = common.parse_review_markers(gh_client.comments(last["pr"]), gh_client.BOT)
+        return "\n\n".join(m["_body"].split("\n", 1)[1] for m in found if m.get("reviewed-sha") == last.get("head"))
+
+    def pipeline_pr(self, last):
+        """(pr, failure). The PR must be ours and still at the commit the last stage saw."""
         if not last.get("pr") or not last.get("head"):
-            return self.stop("inconsistent", "stage marker without PR or head")
+            return None, self.stop("inconsistent", "stage marker without PR or head")
         pr = gh_client.pr(last["pr"])
-        branch = f"ai/issue-{self.number}"
-        if pr["state"] != "open" or pr["user"]["login"] != gh_client.BOT or pr["head"]["ref"] != branch:
-            return self.stop("inconsistent", f"PR #{last['pr']} is not an open pipeline PR for this issue")
-        head = pr["head"]["sha"]
-        if head != last["head"]:
-            return self.stop("head_moved", "the PR head is not the commit the stage pushed")
+        if pr["state"] != "open" or pr["user"]["login"] != gh_client.BOT or pr["head"]["ref"] != f"ai/issue-{self.number}":
+            return None, self.stop("inconsistent", f"PR #{last['pr']} is not an open pipeline PR for this issue")
+        if pr["head"]["sha"] != last["head"]:
+            return None, self.stop("head_moved", "the PR head is not the commit the last stage saw")
+        return pr, None
+
+    def ci(self, head, flow):
         ci = flow["ci"]
-        verdict, run_id = gates.ci_result(
+        return gates.ci_result(
             runs=gh_client.workflow_runs(ci["workflow"], f"head_sha={head}&per_page=50"),
-            statuses=gh_client.statuses(head), branch=branch, head_sha=head, context=ci["context"],
+            statuses=gh_client.statuses(head), branch=f"ai/issue-{self.number}", head_sha=head, context=ci["context"],
             definition=gh_client.file_at(f".github/workflows/{ci['workflow']}", head),
             required_version=ci["version"], bot=gh_client.BOT)
+
+    def review(self, last, lock, flow):  # 8
+        pr, failure = self.pipeline_pr(last)
+        if failure:
+            return failure
+        info = gates.classify(gates.pr_diff(self.repo_dir, "HEAD", last["head"]), flow)
+        extra = {"tier": gates.review_tier(info), "head": last["head"], "pr": last["pr"],
+                 "files": info["files"], "lines": info["lines"],
+                 "sensitive": "+".join(info["sensitive"]) or "none", "spec_change": "yes" if info["spec"] else "no"}
+        if (flow.get("subreview") or {}).get("force"):
+            extra["subreview"] = "required"
+        return self.launch("review", self.rounds, lock, flow, **extra)
+
+    def merge(self, last, lock, flow):
+        pr, failure = self.pipeline_pr(last)
+        if failure:
+            return failure
+        _, run_id = self.ci(last["head"], flow)
+        return self.launch("merge", self.rounds, lock, flow, head=last["head"], pr=last["pr"], ci_run=run_id)
+
+    def after_merge(self, last, lock, flow):
+        result, number = last.get("result"), last.get("pr")
+        if result == "merged":
+            gh_client.close_issue(self.number)
+            self.set_state("flow:done")
+            self.status(f"完了：PR #{number} をマージ")
+            return "done"
+        if result == "go_pending":
+            return self.stop("go_pending", f"GO。PR #{number} を確認してマージしてください")
+        if result == "strict":
+            return self.stop("strict", f"重大な変更を含みます。PR #{number} を確認してマージしてください")
+        if result in ("gate_ng", "conflict", "yaml_mismatch", "ci_unreported"):
+            return self.stop(result, "マージ段のコメントに不合格の条件があります")
+        if result not in ("ci_pending", "ci_fail"):
+            return self.stop("error", f"cannot judge: stage=merge result={result}")
+        pr, failure = self.pipeline_pr(last)
+        if failure:
+            return failure
+        verdict, run_id = self.ci(last["head"], flow)
+        if result == "ci_fail" or verdict == "failure":  # 18, 19
+            return self.fix("ci", "ci_fail", f"CI fails in round {self.rounds}", lock, flow, ci_run=run_id)
         if verdict == "version_mismatch":
-            return self.stop("yaml_mismatch", f"CI definition at {head} is not version {ci['version']}")
-        text = {"success": "CI success", "failure": "CI failure", "pending": "CI 実行中",
-                "unconfirmed": "CI 未確定"}[verdict]
-        run = f"（CI run {run_id}）" if run_id else ""
-        self.status(f"レビュー段待ち：PR #{last['pr']}、head `{head[:7]}`、{text}{run}")
-        return f"await_review:{verdict}"
+            return self.stop("yaml_mismatch", f"CI definition at {last['head']} is not version {flow['ci']['version']}")
+        if verdict == "pending":
+            self.status(f"CI の完了待ち（CI run {run_id}）")
+            return "wait"
+        return self.launch("merge", self.rounds, lock, flow, head=last["head"], pr=number, ci_run=run_id)
 
 
 def dispatch(number, config_dir, repo_dir, now=None):

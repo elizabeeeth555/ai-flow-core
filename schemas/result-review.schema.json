@@ -1,0 +1,32 @@
+{
+  "type": "object",
+  "required": ["verdict", "confidence", "findings", "unverified"],
+  "additionalProperties": false,
+  "properties": {
+    "verdict": {"type": "string", "enum": ["ok", "needs-fix"]},
+    "confidence": {"type": "string", "enum": ["high", "low"]},
+    "findings": {"type": "array", "items": {
+      "type": "object",
+      "required": ["id", "severity", "file", "summary"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string"},
+        "severity": {"type": "string", "enum": ["must-fix", "suggestion"]},
+        "file": {"type": "string"},
+        "line": {"type": "string"},
+        "summary": {"type": "string"}
+      }
+    }},
+    "unverified": {"type": "array", "items": {
+      "type": "object",
+      "required": ["id", "summary", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string"},
+        "summary": {"type": "string"},
+        "reason": {"type": "string"}
+      }
+    }},
+    "resolved": {"type": "array", "items": {"type": "string"}}
+  }
+}

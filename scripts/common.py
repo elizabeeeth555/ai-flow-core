@@ -5,7 +5,7 @@ import os
 import re
 
 TOKEN_ENV = ("CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "GITHUB_TOKEN", "GH_TOKEN")
-TOKEN_SHAPE = re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}|gh[pousr]_[A-Za-z0-9]{20,}")
+TOKEN_SHAPE = re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}|(?<![A-Za-z0-9])sk-[A-Za-z0-9_\-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}")
 
 
 def load_config(path):
@@ -131,3 +131,46 @@ def spec_reference(body):
 def spec_excerpt(spec, spec_id):
     m = re.search(rf"^## {re.escape(spec_id)}\b.*?(?=^## |\Z)", spec, re.M | re.S)
     return m.group(0).strip() if m else None
+
+
+def parse_review_markers(comments, bot):
+    """Review markers (first line of a bot comment on the PR), oldest first, with the comment body."""
+    found = []
+    for c in comments:
+        m = re.match(r"<!-- ai-flow:review (.*?) -->", c["body"])
+        if m and c["login"] == bot:
+            found.append({**dict(kv.split("=", 1) for kv in m.group(1).split()), "_body": c["body"]})
+    return found
+
+
+def check_families(flow, agent):
+    """The reviewer and the sub-reviewer must be different model families (design 5.11)."""
+    mine, other = agent.get("family"), (flow.get("subreview") or {}).get("family")
+    if not mine or not other or mine == other:
+        raise ValueError(f"review and sub-review families must be set and different: {mine!r} / {other!r}")
+
+
+def one_line(text):
+    """Model-written text inside a comment: one line, no forged markers, no mentions."""
+    return defang(" ".join(str(text).split())).replace("@", "@\u200b")
+
+
+def review_comment(reviewer, head, payload, rereview=False):
+    """A review in REVIEW_FORMAT (docs/REVIEW_FORMAT.md of the template)."""
+    def items(rows):
+        return "\n".join(rows) if rows else "- なし"
+
+    def finding(f):
+        where = f"{f['file']}:{f['line']}" if f.get("line") else f["file"]
+        return f"- {one_line(where)} {one_line(f['summary'])}"
+
+    must = [finding(f) for f in payload["findings"] if f["severity"] == "must-fix"]
+    other = [finding(f) for f in payload["findings"] if f["severity"] != "must-fix"]
+    unverified = [f"- {one_line(u['summary'])}（理由：{one_line(u['reason'])}）" for u in payload["unverified"]]
+    resolved = ""
+    if rereview:
+        resolved = "### 解消を確認した指摘\n" + items([f"- {one_line(r)}" for r in payload.get("resolved", [])]) + "\n\n"
+    return (f"## レビュー（{reviewer}）\n判定: {'OK' if payload['verdict'] == 'ok' else '要修正'}\n対象: {head[:7]}\n\n"
+            f"{resolved}### 要修正（マージ前に直す）\n{items(must)}\n\n"
+            f"### 提案（任意・直さなくてもマージ可）\n{items(other)}\n\n"
+            f"### 確認できなかったこと\n{items(unverified)}")

@@ -67,6 +67,15 @@ def result_skeleton(args, flow, **extra):
 
 # ---------------------------------------------------------------- prepare
 
+def review_findings(pr, head):
+    """Review comments of the pipeline that asked for a fix. head=None: the newest round, whatever its head."""
+    found = [m for m in common.parse_review_markers(gh_client.comments(pr), gh_client.BOT)
+             if m.get("verdict") == "needs-fix" and (head is None or m.get("reviewed-sha") == head)]
+    if head is None and found:
+        found = [m for m in found if m["reviewed-sha"] == found[-1]["reviewed-sha"]]
+    return "\n\n".join(m["_body"].split("\n", 1)[1] for m in found)
+
+
 def prepare(args):
     flow = common.load_config(f"{args.config}/config/flow.yml")
     role = common.load_config(f"{args.config}/roles/{args.stage}.yml")
@@ -84,7 +93,8 @@ def prepare(args):
     if (started.get("name"), started.get("status")) != (args.stage, "started"):
         started = {}
     meta = {"stage": args.stage, "issue": args.issue, "base_sha": base_sha, "branch": branch,
-            "round": int(started["round"]) if started.get("round") else None}
+            "round": int(started["round"]) if started.get("round") else None,
+            "config_sha": started.get("config-sha")}
     result = result_skeleton(args, flow)
 
     def stop(status, detail):
@@ -119,8 +129,8 @@ def prepare(args):
     meta.update(allowed=allowed, spec_sha=spec_sha)
     if args.stage == "implement" and done:
         return stop("error", "precondition: implement already done for this issue")
-    if args.stage == "fix" and not done:
-        return stop("error", "precondition: fix without a finished implement stage")
+    if args.stage in ("fix", "review") and not done:
+        return stop("error", f"precondition: {args.stage} without a finished implement stage")
 
     values = {
         "issue_body": body, "issue_sha256": meta["issue_sha256"], "spec_path": spec_path, "spec_sha": spec_sha,
@@ -128,14 +138,33 @@ def prepare(args):
         "forbidden_paths": "\n".join(f"- {p}" for p in flow["forbidden_paths"]),
         "status_area": f"{spec_path} の各仕様IDの節にある <!-- impl-status:start --> と <!-- impl-status:end --> の間",
     }
+    tier = role["model_tier"]
+    if args.stage == "review":
+        if done[-1].get("head") != base_sha or not done[-1].get("pr"):
+            return stop("error", "precondition: the branch head is not the commit the stage pushed")
+        pr = int(done[-1]["pr"])
+        diff = gates.pr_diff(args.workdir, "origin/main", base_sha)
+        previous = review_findings(pr, None)
+        values.update(
+            pr_diff=diff["text"], changed_files="\n".join(f"- {p}" for _, p in diff["changes"]),
+            previous_findings=previous or "なし（初回のレビュー）")
+        tier = started.get("tier") or tier
+        meta.update(head=base_sha, pr=pr, rereview=bool(previous),
+                    forced_subreview=started.get("subreview") == "required")
+
     if args.stage == "fix":
         log, source = None, None
-        if done[-1].get("test") == "fail":
+        cause = started.get("cause")
+        if cause == "review":
+            log, source = review_findings(int(done[-1]["pr"]), base_sha), "review"
+            if not log:
+                return stop("error", "precondition: no review asking for a fix on the branch head")
+        elif cause != "ci" and done[-1].get("test") == "fail":
             for body_ in reversed(gh_client.bot_comments(args.issue)):
                 if body_.startswith("<!-- ai-flow:test-log"):
                     log, source = body_.split("\n", 1)[1], "test"
                     break
-        if log is None:
+        if log is None and source != "review":
             log = gh_client.failed_ci_log(flow["ci"]["workflow"], base_sha)
             source = "ci"
         if log is None:
@@ -149,15 +178,15 @@ def prepare(args):
 
     template = open(f"{args.config}/{role['prompt']}", encoding="utf-8").read()
     # single pass, so that text inside an inserted value is never expanded again
-    prompt = re.sub(r"\{\{(\w+)\}\}", lambda m: values[m.group(1)], template)
+    prompt = re.sub(r"\{\{(\w+)\}\}", lambda m: str(values[m.group(1)]), template)
     size = len(prompt.encode())
     if size > flow["prompt_max_bytes"][args.stage]:
         return stop("input_too_large", f"{size} bytes")
     open(f"{out}/prompt.md", "w", encoding="utf-8").write(prompt)
-    tier = role["model_tier"]
+    higher = agent["models"].get("top") if args.stage == "review" and tier != "top" else None
     common.write_json(f"{args.run_dir}/task.json", {
         "interface_version": 1, "run_id": result["run_id"], "role": args.stage, "model_tier": tier,
-        "model": agent["models"][tier], "cli_version": agent["cli_version"], "family": agent["family"],
+        "model": agent["models"][tier], "escalate_model": higher, "cli_version": agent["cli_version"], "family": agent["family"],
         "profile": role["profile"], "limits": role["limits"], "result_schema": role["result_schema"],
         "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()})
     shutil.copytree(os.path.join(args.workdir, ".git"), os.path.join(args.run_dir, "pristine.git"), symlinks=True)
@@ -185,11 +214,17 @@ def agent(args):
     r, payload, attempts, retried = run_agent.run(
         binary=binary, model=task["model"], profile=task["profile"], max_turns=task["limits"]["max_turns"],
         timeout_sec=task["limits"]["timeout_sec"], prompt=open(f"{out}/prompt.md", encoding="utf-8").read(),
-        workdir=args.workdir, schema=schema)
+        workdir=args.workdir, schema=schema, escalate_model=task.get("escalate_model"))
     status, detail, patch = r["status"], r["detail"], b""
     version = claude_code.cli_version(binary)
+    tier, model = task["model_tier"], task["model"]
+    if retried == "tier_escalation":
+        tier, model = "top", task["escalate_model"]
     if git_state(f"{args.workdir}/.git") != before:
         status, detail = "head_moved", None
+    elif task["role"] == "review":
+        if make_patch(args.run_dir, args.workdir):  # the reviewer must leave the tree as it was
+            status, detail = "error", "review_changed_the_tree"
     elif status == "ok" and payload["outcome"] == "cannot_fix":
         status, detail = "cannot_fix", None  # nothing is applied or tested; the dispatcher stops the issue
     elif status == "ok":
@@ -210,8 +245,8 @@ def agent(args):
     result = result_skeleton(args, flow)
     result.update(
         status=status, detail=detail, payload=payload, logs={"raw": "raw.log"},
-        agent={"name": "claude-code", "cli_version": version, "family": task["family"], "tier": task["model_tier"],
-               "model": task["model"], "models_used": sorted({m for a in attempts for m in a["metrics"]["models"]})},
+        agent={"name": "claude-code", "cli_version": version, "family": task["family"], "tier": tier,
+               "model": model, "models_used": sorted({m for a in attempts for m in a["metrics"]["models"]})},
         metrics={**{k: total(k) for k in keys}, "retried": retried, "initial_tier": task["model_tier"],
                  "attempts": len(attempts)})
     result["inputs"]["prompt_sha256"] = task["prompt_sha256"]
@@ -263,7 +298,7 @@ def test(args):
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("command", choices=["prepare", "agent", "test"])
-    p.add_argument("--stage", choices=["implement", "fix"])
+    p.add_argument("--stage", choices=["implement", "fix", "review"])
     p.add_argument("--issue", type=int)
     p.add_argument("--config", required=True, help=".ai-flow directory taken from main, outside the work tree")
     p.add_argument("--config-repo", help="checkout of main with full history (to read the pinned SPEC)")

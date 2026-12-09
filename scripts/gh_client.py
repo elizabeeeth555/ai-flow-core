@@ -122,3 +122,17 @@ def pr(number):
 
 def file_at(path, ref):
     return _gh(["api", "-H", "Accept: application/vnd.github.raw+json", f"repos/{repo()}/contents/{path}?ref={ref}"])
+
+
+def close_issue(number):
+    _gh(["api", "-X", "PATCH", f"repos/{repo()}/issues/{int(number)}", "-f", "state=closed"])
+
+
+def repo_comments_since(iso):
+    """Issue and PR comments of the whole repository updated since `iso`."""
+    return _lines(f"repos/{repo()}/issues/comments?per_page=100&since={iso}",
+                  ".[] | {body, created_at, login: .user.login}")
+
+
+def merge_pr(number, head_sha):
+    _gh(["pr", "merge", str(int(number)), "-R", repo(), "--squash", "--match-head-commit", head_sha])

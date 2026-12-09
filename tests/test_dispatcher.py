@@ -52,7 +52,7 @@ class Base(unittest.TestCase):
         os.makedirs(f"{self.repo}/.ai-flow/roles")
         open(f"{self.repo}/docs/SPEC.md", "w").write("## CALC-001 x\n\ntext\n")
         common.write_json(f"{self.repo}/.ai-flow/config/flow.yml", FLOW)
-        for role in ("implement", "fix"):
+        for role in ("implement", "fix", "review"):
             common.write_json(f"{self.repo}/.ai-flow/roles/{role}.yml", {"model_tier": "standard"})
         sh("git", "init", "-q", "-b", "main", cwd=self.repo)
         sh("git", "add", "-A", cwd=self.repo)
@@ -208,27 +208,6 @@ class Transitions(Base):
         self.assertEqual(self.go(NOW + datetime.timedelta(hours=9)), "wait")
         self.stage_runs = []
         self.assertEqual(self.go(NOW + datetime.timedelta(hours=9)), "stop:stalled")
-
-    def test_await_review(self):
-        self.locked({"name": "implement", "status": "started", "round": 1},
-                    {"name": "implement", "status": "done", "result": "ok", "head": HEAD, "pr": 7})
-        run = {"id": 5, "head_sha": HEAD, "head_branch": "ai/issue-1", "event": "workflow_dispatch",
-               "status": "in_progress", "triggering_actor": {"login": BOT}}
-        self.ci_runs = [run]
-        status = lambda state, run_id=5, login=BOT: {"context": "ci-status", "state": state, "creator": {"login": login},
-                                                     "target_url": f"https://x/actions/runs/{run_id}"}
-        self.assertEqual(self.go(), "await_review:pending")
-        run["status"] = "completed"
-        self.statuses = [status("success", 4), status("success", login="someone")]
-        self.assertEqual(self.go(), "await_review:unconfirmed")
-        self.statuses = [status("failure")]
-        self.assertEqual(self.go(), "await_review:failure")
-        self.statuses = [status("success")]
-        self.assertEqual(self.go(NOW + datetime.timedelta(days=3)), "await_review:success")  # waiting is not a stall
-        self.assertEqual(self.names(), ["flow:running"])
-        self.assertEqual(sum(c["body"].startswith("<!-- ai-flow:status") for c in self.comments), 1)
-        self.definition = "env:\n  AI_FLOW_CI_VERSION: 1\n"
-        self.assertEqual(self.go(), "stop:yaml_mismatch")
 
     def test_inconsistent_and_hash(self):
         self.labels("flow:running", "needs-human")

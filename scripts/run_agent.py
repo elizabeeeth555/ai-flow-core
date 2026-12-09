@@ -5,11 +5,29 @@ import time
 
 from adapters import claude_code
 
-TYPES = {"string": str, "boolean": bool, "object": dict}
+TYPES = {"string": str, "boolean": bool, "object": dict, "array": list}
+
+
+def conforms(value, schema):
+    """The subset of JSON Schema the role schemas use."""
+    if not isinstance(value, TYPES[schema["type"]]):
+        return False
+    if "enum" in schema and value not in schema["enum"]:
+        return False
+    if schema["type"] == "array":
+        return all(conforms(v, schema["items"]) for v in value)
+    if schema["type"] == "object":
+        props = schema.get("properties", {})
+        if set(schema.get("required", [])) - set(value):
+            return False
+        if schema.get("additionalProperties") is False and set(value) - set(props):
+            return False
+        return all(conforms(v, props[k]) for k, v in value.items() if k in props)
+    return True
 
 
 def extract_payload(text, schema):
-    """Last fenced json block of the final message, checked against the (flat) role schema."""
+    """Last fenced json block of the final message, checked against the role schema."""
     blocks = re.findall(r"```json\s*\n(.*?)\n```", text, re.S)
     if not blocks:
         return None, "no_block"
@@ -17,17 +35,18 @@ def extract_payload(text, schema):
         data = json.loads(blocks[-1])
     except ValueError:
         return None, "schema"
-    props = schema["properties"]
-    if (not isinstance(data, dict) or set(schema["required"]) - set(data) or set(data) - set(props)
-            or any(not isinstance(v, TYPES[props[k]["type"]]) for k, v in data.items())
-            or any("enum" in props[k] and v not in props[k]["enum"] for k, v in data.items())
-            or (data.get("outcome") == "cannot_fix" and not str(data.get("reason", "")).strip())):
+    if (not conforms(data, schema)
+            or (data.get("outcome") == "cannot_fix" and not str(data.get("reason", "")).strip())
+            # "needs-fix" without anything to fix cannot be acted on
+            or (data.get("verdict") == "needs-fix"
+                and not any(f["severity"] == "must-fix" for f in data.get("findings", [])))):
         return None, "schema"
     return data, None
 
 
-def run(*, binary, model, profile, max_turns, timeout_sec, prompt, workdir, schema):
-    """Output-invalid gets one retry with half the turns. No tier switching (undecided; V13 is `standard` only)."""
+def run(*, binary, model, profile, max_turns, timeout_sec, prompt, workdir, schema, escalate_model=None):
+    """One retry per stage, shared by two causes: invalid output (half the turns) and, only when `escalate_model`
+    is given (review role, design 5.12), running out of turns (same stage again on the higher tier)."""
     deadline = time.time() + timeout_sec
     attempts, retried = [], None
     turns = max_turns
@@ -40,7 +59,10 @@ def run(*, binary, model, profile, max_turns, timeout_sec, prompt, workdir, sche
             if problem:
                 r["status"], r["detail"] = "output_invalid", problem
         attempts.append(r)
-        if r["status"] == "output_invalid" and retried is None:
+        if retried is None and r["status"] == "output_invalid":
             retried, turns = "output_invalid", max(1, max_turns // 2)
+            continue
+        if retried is None and escalate_model and (r["status"], r["detail"]) == ("limit", "max_turns"):
+            retried, model = "tier_escalation", escalate_model
             continue
         return r, payload, attempts, retried
