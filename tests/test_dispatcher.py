@@ -252,5 +252,127 @@ class Transitions(Base):
         self.assertEqual((self.names(), self.reasons()), (["needs-human"], ["error"]))
 
 
+class Resume(Base):
+    """Design 7.5. T18: the stage a resume goes back to and the round reset. T19: edits to the required sections."""
+
+    def stopped(self, *markers):
+        self.locked({"name": "implement", "status": "started", "round": 1}, *markers)
+        self.labels("needs-human", "flow:resume", "keep")
+
+    def resets(self):
+        return [c for c in self.comments if c["body"].startswith("<!-- ai-flow:round-reset at=")]
+
+    def test_busy_run_changes_nothing(self):
+        self.stopped()
+        self.stage_runs = [{"status": "in_progress", "display_title": "ai-flow-stage implement #1"}]
+        self.assertEqual(self.go(), "resume_busy")
+        self.assertEqual((self.names(), self.dispatched, self.resets()), (["keep", "needs-human"], [], []))
+
+    def test_t18_no_pr_goes_to_implement_with_a_reset(self):
+        self.stopped({"name": "fix", "status": "started", "round": 2}, {"name": "fix", "status": "failed", "result": "limit"})
+        self.assertEqual(self.go(), "dispatch:implement:1")  # rounds counted from the reset
+        self.assertEqual((self.names(), self.dispatched, len(self.resets())), (["flow:running", "keep"], ["implement"], 1))
+
+    def test_t18_open_pr_goes_to_review(self):
+        self.pr["head"]["sha"] = self.sha
+        self.stopped({"name": "implement", "status": "done", "result": "ok", "pr": 7, "head": self.sha})
+        self.assertEqual(self.go(), "dispatch:review:1")
+        self.assertEqual((self.names(), self.dispatched, len(self.resets())), (["flow:running", "keep"], ["review"], 1))
+
+    def test_t18_closed_pr_counts_as_no_pr(self):
+        self.pr["state"] = "closed"
+        self.stopped({"name": "implement", "status": "done", "result": "ok", "pr": 7, "head": HEAD})
+        self.assertEqual(self.go(), "dispatch:implement:1")
+
+    def test_t18_every_resume_resets(self):
+        self.stopped()
+        self.go()
+        self.labels("needs-human", "flow:resume")
+        self.post(common.marker(name="implement", status="failed", result="limit"))
+        self.go()
+        self.assertEqual(len(self.resets()), 2)
+
+    def test_t19_changed_required_section_is_recorded_and_resume_continues(self):
+        self.stopped()
+        lock = common.parse_locks(self.comments)[0][1]
+        self.issue["body"] = self.issue["body"].replace("- x\n", "- y\n")  # 対象外
+        self.assertEqual(self.go(), "dispatch:implement:1")
+        self.assertTrue(any("必須の節" in c["body"] and "変更" in c["body"] for c in self.comments))
+        new = common.parse_locks(self.comments)[0][1]
+        body = common.normalize_body(self.issue["body"])
+        self.assertEqual(new["flow-sha"], lock["flow-sha"])  # the flow version stays
+        self.assertEqual((new["issue-sha256"], new["core-sha256"]), (common.sha256(body), common.core_sha256(body)))
+        self.assertEqual(len(common.parse_locks(self.comments)), 1)
+        # what run_stage checks after the stage starts
+        info = gates.issue_gate(self.issue, FLOW, self.repo, "o")[1]
+        self.assertEqual(gates.lock_mismatches(new, info), [])
+        # and the dispatcher's own check on the next run (advance): the stage finishes, the review is started
+        self.pr["head"]["sha"] = self.sha
+        self.post(common.marker(name="implement", status="done", result="ok", pr=7, head=self.sha))
+        self.assertEqual(self.go(), "dispatch:review:1")
+
+    def test_t19_resume_into_review_passes_advance_hash_check(self):
+        self.pr["head"]["sha"] = self.sha
+        self.stopped({"name": "implement", "status": "done", "result": "ok", "pr": 7, "head": self.sha})
+        self.issue["body"] = self.issue["body"].replace("- x\n", "- y\n")
+        self.assertEqual(self.go(), "dispatch:review:1")
+        self.post(common.marker(name="review", status="done", result="ok", pr=7, head=self.sha))
+        self.go()
+        self.assertNotIn("hash_mismatch", self.reasons())
+
+    def test_a2_resume_into_review_then_needs_fix_goes_to_fix(self):
+        self.pr["head"]["sha"] = self.sha
+        self.stopped({"name": "implement", "status": "done", "result": "ok", "pr": 7, "head": self.sha})
+        self.assertEqual(self.go(), "dispatch:review:1")
+        self.post(common.marker(name="review", status="done", result="needs_fix", pr=7, head=self.sha))
+        self.assertEqual(self.go(), "dispatch:fix:2")
+        self.assertNotIn("inconsistent", self.reasons())
+        self.post(common.marker(name="fix", status="done", result="ok", pr=7, head=self.sha))
+        self.assertEqual(self.go(), "dispatch:review:2")
+        self.post(common.marker(name="review", status="done", result="needs_fix", pr=7, head=self.sha))
+        self.assertEqual(self.go(), "dispatch:fix:3")  # the resumed review counts as round 1
+
+    def test_t19_supplement_only_edit_resumes_and_passes_later_checks(self):
+        self.stopped()
+        lock = common.parse_locks(self.comments)[0][1]
+        self.issue["body"] += "\n\n## 補足・方針\nこの方針で進める\n"  # not a required section
+        self.assertEqual(self.go(), "dispatch:implement:1")
+        self.assertFalse(any("必須の節" in c["body"] for c in self.comments))  # no change comment
+        new = common.parse_locks(self.comments)[0][1]
+        body = common.normalize_body(self.issue["body"])
+        self.assertEqual((new["flow-sha"], new["spec-sha"]), (lock["flow-sha"], lock["spec-sha"]))
+        self.assertEqual(new["core-sha256"], lock["core-sha256"])
+        self.assertEqual(new["issue-sha256"], common.sha256(body))
+        info = gates.issue_gate(self.issue, FLOW, self.repo, "o")[1]
+        self.assertEqual(gates.lock_mismatches(new, info), [])
+        self.pr["head"]["sha"] = self.sha
+        self.post(common.marker(name="implement", status="done", result="ok", pr=7, head=self.sha))
+        self.assertEqual(self.go(), "dispatch:review:1")
+
+    def test_unchanged_required_sections_leave_no_change_comment(self):
+        self.stopped()
+        self.go()
+        self.assertFalse(any("必須の節" in c["body"] for c in self.comments))
+
+    def test_without_lock_the_gate_decides(self):
+        self.labels("needs-human", "flow:resume")
+        self.assertEqual(self.go(), "dispatch:implement:1")
+        self.assertEqual(len(common.parse_locks(self.comments)), 1)
+        self.comments, self.dispatched = [], []
+        self.issue["body"] = self.issue["body"].replace("## 完了条件\n1. x\n", "")
+        self.labels("needs-human", "flow:resume")
+        self.assertEqual(self.go(), "stop:issue_gate")
+        self.assertEqual((self.names(), self.dispatched), (["needs-human"], []))
+
+    def test_gate_is_not_skipped_and_waits_behind_another(self):
+        self.stopped()
+        self.running = [9]
+        self.assertEqual(self.go(), "queued")
+        self.assertEqual((self.names(), self.dispatched), (["flow:queued", "keep"], []))
+        self.running = []
+        self.assertEqual(self.go(), "dispatch:implement:1")  # queued with a lock is picked up again
+        self.assertEqual(len(self.resets()), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
