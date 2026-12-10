@@ -190,7 +190,8 @@ class Dispatcher:
         return self.start()
 
     def preflight(self):  # 4-6: the checks before any stage starts. (result, info); a result means: do not start
-        others = [n for n in gh_client.open_issues_with("flow:running") if n != self.number]
+        # a closed Issue that still has `flow:running` counts: its agent job is not stopped by the close (design 3)
+        others = [n for n in gh_client.issues_with("flow:running", "all") if n != self.number]
         if others:
             self.status(f"実行待ち（#{others[0]} が実行中）")
             return "queued", None
@@ -456,10 +457,26 @@ class Dispatcher:
         return self.launch("merge", self.rounds, lock, flow, head=last["head"], pr=number, ci_run=run_id)
 
 
-def dispatch(number, config_dir, repo_dir, now=None):
+def start_next(config_dir, repo_dir, now=None):
+    """Design 3 #4: with no `flow:running` Issue (a closed one counts), start the first `flow:queued` one: queue
+    time, then Issue number. The same run() as any other start; one that stops (gate etc.) frees the turn for the next."""
+    tried = set()
+    while not gh_client.issues_with("flow:running", "all"):
+        waiting = [n for n in gh_client.issues_with("flow:queued", "open") if n not in tried]
+        if not waiting:
+            return
+        number = min(waiting, key=lambda n: (gh_client.queued_since(n), n))
+        tried.add(number)
+        try:
+            print(f"queue: #{number} -> {dispatch(number, config_dir, repo_dir, now, chain=False)}")
+        except Exception as e:  # recorded on that Issue by dispatch(); it does not hold up the others
+            print(f"::error::queue: #{number} failed: {common.one_line(e)}")
+
+
+def dispatch(number, config_dir, repo_dir, now=None, chain=True):
     d = Dispatcher(number, config_dir, repo_dir, now)
     try:
-        return d.run()
+        result = d.run()
     except Exception as e:
         note = f"dispatcher failed: {type(e).__name__}: {common.redact(str(e), common.secret_values())[:800]}"
         try:
@@ -471,7 +488,15 @@ def dispatch(number, config_dir, repo_dir, now=None):
                 print("::error::nothing written: the state was not read, or the Issue is not one to stop")
         except Exception as again:
             print(f"::error::could not complete the stop: {common.one_line(common.redact(str(again), common.secret_values()))}")
+        if chain:  # a stop frees the turn, so the queue must not wait for the next wake-up
+            try:
+                start_next(config_dir, repo_dir, now)
+            except Exception as queue:
+                print(f"::error::queue not evaluated: {common.one_line(queue)}")
         raise e
+    if chain:
+        start_next(config_dir, repo_dir, now)
+    return result
 
 
 def main(argv=None):

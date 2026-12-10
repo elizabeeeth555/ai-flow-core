@@ -235,6 +235,40 @@ class Stage(Repo):
         self.assertEqual(self.go(), "done")
         self.assertEqual((self.merged, self.closed, self.names()), ([(7, self.head)], [1], ["flow:done"]))
 
+    def closed_stage(self, auto, close_when):
+        """Run the merge stage on an Issue that is closed at `close_when` ("start" or "gate"); returns the wake-ups."""
+        woke = []
+        self.comments, self.pr_comments = [], []
+        self.reviewed()
+        self.to_review(self.done("review", "ok"))
+        self.assertEqual(self.go(), "dispatch:merge:1")
+        before = len(self.comments)
+        if close_when == "start":
+            self.issue["state"] = "closed"
+        evaluate, calls = self.evaluate_on_main, []
+
+        def closing(*args, **kw):
+            out = evaluate(*args, **kw)
+            calls.append(1)
+            if len(calls) == (1 if close_when == "gate" else 2):  # "last": during the re-read before the merge
+                self.issue["state"] = "closed"
+            return out
+        with mock.patch.object(merge, "evaluate", closing if close_when != "start" else evaluate), \
+                mock.patch.object(gh_client, "wake_dispatcher", woke.append):
+            self.assertEqual(merge.stage(1, {**FLOW, "auto_merge": auto}, self.repo), 0)
+        self.assertEqual(len(self.comments), before)  # nothing written
+        return woke
+
+    def test_closed_before_the_merge_stage_writes_nothing_and_frees_the_label(self):
+        self.assertEqual(self.closed_stage(True, "start"), [1])
+        self.assertEqual((self.merged, self.names()), ([], []))
+
+    def test_closed_while_the_gate_runs_is_not_merged(self):
+        for when in ("gate", "last"):
+            self.assertEqual(self.closed_stage(True, when), [1], when)
+            self.assertEqual((self.merged, self.names()), ([], []), when)
+            self.issue["state"] = "open"
+
     def test_ci_failure_starts_fix(self):
         self.assertEqual(self.run_merge("failure"), "ci_fail")
         self.assertEqual(self.go(), "dispatch:fix:2")

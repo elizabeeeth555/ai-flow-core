@@ -72,7 +72,7 @@ class Base(unittest.TestCase):
             "set_labels": lambda n, xs: self.issue.update(labels=[{"name": x} for x in xs]),
             "bot_comments": lambda n: [c["body"] for c in self.comments if c["login"] == BOT],
             "remove_label": lambda n, x: self.issue["labels"].remove({"name": x}),
-            "open_issues_with": lambda x: self.running,
+            "issues_with": lambda x, state="open": self.running if x == "flow:running" else [],
             "dispatch_stage": lambda w, s, n, stub=None: (self.dispatched.append(s), self.stubs.append(stub)),
             "workflow_runs": lambda w, q="": self.ci_runs if w == "ci.yml" else self.stage_runs,
             "statuses": lambda s: self.statuses,

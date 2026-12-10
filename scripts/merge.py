@@ -64,12 +64,25 @@ def table(checks):
                      for name, ok, note in checks)
 
 
+def cancelled(issue):
+    """A closed Issue is a cancellation (design 7.2): the stage writes nothing, merges nothing, and frees the queue."""
+    if gh_client.issue(issue)["state"] == "open":
+        return False
+    gh_client.release_closed(issue)
+    print("issue closed: nothing written, nothing merged")
+    return True
+
+
 def stage(issue, flow, repo_dir):
+    if cancelled(issue):
+        return 0
     markers, lock, _ = read_state(issue)
     started = markers[-1] if markers else {}
     if (started.get("name"), started.get("status")) != ("merge", "started"):
         raise RuntimeError("the dispatcher has not started this stage")
     result, checks, facts = evaluate(issue, flow, repo_dir, started.get("ci-run"))
+    if cancelled(issue):  # closed while the gate ran (the gate itself would say NO-GO)
+        return 0
     restart = None
     if result == "ci_unconfirmed":  # restart CI once per head, then give up (design 3 #16)
         if any(m.get("name") == "merge" and m.get("ci-restart") and m.get("head") == facts["head"] for m in markers):
@@ -80,6 +93,8 @@ def stage(issue, flow, repo_dir):
     auto = common.auto_merge(flow)
     if result == "go" and auto:  # re-read right before merging (design 4.3, decision D)
         again, checks, now = evaluate(issue, flow, repo_dir, facts["ci_run"])
+        if cancelled(issue):  # the last look before the merge (design 4.3)
+            return 0
         if (again, now["head"]) != ("go", facts["head"]):
             result = "gate_ng"
         elif now["base"] != facts["base"] and evaluate(issue, flow, repo_dir, facts["ci_run"])[0] != "go":
