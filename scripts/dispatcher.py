@@ -52,8 +52,10 @@ class Dispatcher:
         reset = max((i for i, c in enumerate(self.comments)
                      if c["login"] == gh_client.BOT and c["body"].startswith("<!-- ai-flow:round-reset")), default=-1)
         since = [c["body"] for c in self.comments[reset + 1:] if c["login"] == gh_client.BOT]
-        self.rounds = sum(1 for m in common.parse_markers(since)
-                          if m.get("status") == "started" and m.get("name") in ("implement", "fix"))
+        started = [m for m in common.parse_markers(since) if m.get("status") == "started"]
+        self.rounds = sum(1 for m in started if m.get("name") in ("implement", "fix"))
+        if started and started[0].get("name") == "review":  # resumed straight into review (7.5): that review is round 1
+            self.rounds += 1
         engaged = (self.labels & {"flow:queued", "flow:running", "flow:start", "flow:resume"}
                    or self.markers or common.parse_locks(self.comments))
         self.writable = bool(engaged and self.issue["state"] == "open" and "pull_request" not in self.issue
@@ -244,9 +246,12 @@ class Dispatcher:
             if failures:
                 return self.stop("issue_gate", "\n".join(failures))
             if lock.get("core-sha256") != info["core_sha256"]:
+                # follow the current values so that run_stage / advance do not stop on them; flow-sha stays
+                old_core = lock.get("core-sha256", "")
+                lock = self.follow_lock(lock, info)
                 gh_client.comment(self.number, "再開時に必須の節（目的・作業範囲・仕様IDと固定参照・完了条件・対象外）の変更を検出しました。"
-                                               f"lock の core-sha256 `{lock.get('core-sha256', '')[:12]}` → 現在 `{info['core_sha256'][:12]}`。"
-                                               "記録して続行します（flow-sha は変えません）。")
+                                               f"lock の core-sha256 `{old_core[:12]}` → 現在 `{info['core_sha256'][:12]}`。"
+                                               "lock の issue-sha256 / core-sha256 を現在の値に更新して続行します（flow-sha は変えません）。")
         last = self.comments[-1]["id"] if self.comments else 0  # 5
         gh_client.comment(self.number, f"<!-- ai-flow:round-reset at={last} -->\nラウンドをリセットしました（再開）。")
         self.set_state("flow:queued")
@@ -254,6 +259,17 @@ class Dispatcher:
         if lock is None:
             return self.start()
         return self.restart(lock)
+
+    def follow_lock(self, lock, info):
+        """Rewrite the bot's lock comment (its first line) with the current issue-sha256 and core-sha256."""
+        new = {**lock, "issue-sha256": info["issue_sha256"], "core-sha256": info["core_sha256"]}
+        for c in self.comments:
+            if c["login"] == gh_client.BOT and common.parse_locks([c]):
+                first, _, rest = c["body"].partition("\n")
+                marker = common.lock_marker(new["flow-sha"], new["issue-sha256"], new["core-sha256"], new["spec-sha"])
+                gh_client.edit_comment(c["id"], marker + ("\n" + rest if rest else ""))
+                return new
+        raise RuntimeError("lock comment not found")
 
     def restart(self, lock):  # 6: the stage a resume goes back to
         result, _ = self.preflight()

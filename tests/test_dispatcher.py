@@ -298,7 +298,39 @@ class Resume(Base):
         self.issue["body"] = self.issue["body"].replace("- x\n", "- y\n")  # 対象外
         self.assertEqual(self.go(), "dispatch:implement:1")
         self.assertTrue(any("必須の節" in c["body"] and "変更" in c["body"] for c in self.comments))
-        self.assertEqual(common.parse_locks(self.comments)[0][1], lock)  # flow-sha and the rest stay as they were
+        new = common.parse_locks(self.comments)[0][1]
+        body = common.normalize_body(self.issue["body"])
+        self.assertEqual(new["flow-sha"], lock["flow-sha"])  # the flow version stays
+        self.assertEqual((new["issue-sha256"], new["core-sha256"]), (common.sha256(body), common.core_sha256(body)))
+        self.assertEqual(len(common.parse_locks(self.comments)), 1)
+        # what run_stage checks after the stage starts
+        info = gates.issue_gate(self.issue, FLOW, self.repo, "o")[1]
+        self.assertEqual(gates.lock_mismatches(new, info), [])
+        # and the dispatcher's own check on the next run (advance): the stage finishes, the review is started
+        self.pr["head"]["sha"] = self.sha
+        self.post(common.marker(name="implement", status="done", result="ok", pr=7, head=self.sha))
+        self.assertEqual(self.go(), "dispatch:review:1")
+
+    def test_t19_resume_into_review_passes_advance_hash_check(self):
+        self.pr["head"]["sha"] = self.sha
+        self.stopped({"name": "implement", "status": "done", "result": "ok", "pr": 7, "head": self.sha})
+        self.issue["body"] = self.issue["body"].replace("- x\n", "- y\n")
+        self.assertEqual(self.go(), "dispatch:review:1")
+        self.post(common.marker(name="review", status="done", result="ok", pr=7, head=self.sha))
+        self.go()
+        self.assertNotIn("hash_mismatch", self.reasons())
+
+    def test_a2_resume_into_review_then_needs_fix_goes_to_fix(self):
+        self.pr["head"]["sha"] = self.sha
+        self.stopped({"name": "implement", "status": "done", "result": "ok", "pr": 7, "head": self.sha})
+        self.assertEqual(self.go(), "dispatch:review:1")
+        self.post(common.marker(name="review", status="done", result="needs_fix", pr=7, head=self.sha))
+        self.assertEqual(self.go(), "dispatch:fix:2")
+        self.assertNotIn("inconsistent", self.reasons())
+        self.post(common.marker(name="fix", status="done", result="ok", pr=7, head=self.sha))
+        self.assertEqual(self.go(), "dispatch:review:2")
+        self.post(common.marker(name="review", status="done", result="needs_fix", pr=7, head=self.sha))
+        self.assertEqual(self.go(), "dispatch:fix:3")  # the resumed review counts as round 1
 
     def test_unchanged_required_sections_leave_no_change_comment(self):
         self.stopped()
