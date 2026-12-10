@@ -230,6 +230,21 @@ class Stage(Repo):
         self.assertEqual(self.go(), "stop:go_pending")
         self.assertEqual((self.merged, self.names()), ([], ["needs-human"]))
 
+    def test_merge_stage_wakes_the_dispatcher_except_when_it_restarted_the_ci(self):
+        woke = []
+        with mock.patch.object(gh_client, "wake_dispatcher", woke.append):
+            self.assertEqual(self.run_merge(), "go_pending")
+            self.assertEqual(woke, [1])  # the marker is written; nothing else would wake the dispatcher
+            woke.clear()
+            self.assertEqual(self.run_merge("pending"), "ci_pending")
+            self.assertEqual(woke, [])  # the restarted CI wakes it
+
+    def test_a_failed_wake_does_not_fail_the_stage(self):
+        def broken(n):
+            raise gh_client.GhError("boom")
+        with mock.patch.object(gh_client, "wake_dispatcher", broken):
+            self.assertEqual(self.run_merge(), "go_pending")
+
     def test_auto_merge(self):
         self.assertEqual(self.run_merge(auto=True), "merged")
         self.assertEqual(self.go(), "done")

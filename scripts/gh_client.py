@@ -188,6 +188,15 @@ def wake_dispatcher(number):
     _dispatch(ENTRY_WORKFLOW, ["--ref", "main", "-f", f"issue={int(number)}"], lambda r: True)
 
 
+def wake_after_marker(number):
+    """A stage has written its marker. A failed wake must not fail the stage (the marker is the record; the next
+    event or `flow:resume` picks the Issue up), so it is only a warning."""
+    try:
+        wake_dispatcher(number)
+    except GhError as e:
+        print(f"::warning::the dispatcher was not woken: {str(e)[:300]}")
+
+
 def release_closed(number):
     """A stage found its Issue closed (a cancellation, design 7.2). It writes nothing, drops `flow:running`, and
     wakes the dispatcher so that the queue goes on."""
