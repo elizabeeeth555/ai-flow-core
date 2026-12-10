@@ -85,10 +85,12 @@ def publish(args):
         json.dumps({k: result.get(k) for k in ("status", "detail", "agent", "metrics", "inputs", "payload")},
                    ensure_ascii=False, indent=1)) + "\n</details>"
 
-    def finish(status, code, extra="", **fields):
+    def finish(status, code, extra="", wake=True, **fields):
         gh_client.comment(issue, f"{common.marker(**base, status=status, result=code, **fields)}\n"
                                  f"**{stage}** round {meta['round']}: `{code}` ([run]({run_url()}))\n\n{extra}\n\n{record}")
         print(f"stage result={code}")
+        if wake:  # the marker is written; the dispatcher decides the next step (design 3: stages only write and wake)
+            gh_client.wake_after_marker(issue)
         return 0 if status == "done" else 1
 
     if gh_client.issue(issue)["state"] != "open":  # cancelled (design 7.2): write nothing, free the queue
@@ -148,9 +150,11 @@ def publish(args):
         gh_client.dispatch(flow["ci"]["workflow"], branch)
     except gh_client.GhError as e:
         return finish("failed", "dispatch_failed", common.fenced(str(e)), head=head)
+    # CI was dispatched: the end of the CI wakes the dispatcher, so this stage does not.
     if not tests:
-        return finish("failed", "workflow_failed", extra, head=head)
-    return finish("done", "ok" if passed else "test_fail", extra, head=head, pr=pr, test="pass" if passed else "fail")
+        return finish("failed", "workflow_failed", extra, wake=False, head=head)
+    return finish("done", "ok" if passed else "test_fail", extra, wake=False, head=head, pr=pr,
+                  test="pass" if passed else "fail")
 
 
 def main(argv=None):

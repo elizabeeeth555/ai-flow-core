@@ -121,6 +121,8 @@ def stage(issue, flow, repo_dir):
         # Failing the job would record `workflow_failed` on merged work. The dispatcher reads the PR instead.
         print(f"::warning::PR #{facts['pr']} is merged but the marker was not written: {common.one_line(e)}")
     print(f"stage result={result}")
+    if result != "ci_pending":  # ci_pending: the CI restarted above wakes the dispatcher when it ends
+        gh_client.wake_after_marker(issue)
     return 0
 
 
