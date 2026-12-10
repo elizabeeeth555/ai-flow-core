@@ -168,9 +168,31 @@ def remove_label(number, label):
             raise
 
 
-def open_issues_with(label):
-    return _lines(f"repos/{repo()}/issues?state=open&per_page=100&labels={urllib.parse.quote(label)}",
-                  ".[] | .number")
+def issues_with(label, state="open"):
+    """Numbers of the Issues (not PRs) that carry `label`. state="all" also finds closed ones."""
+    return _lines(f"repos/{repo()}/issues?state={state}&per_page=100&labels={urllib.parse.quote(label)}",
+                  ".[] | select(has(\"pull_request\") | not) | .number")
+
+
+def queued_since(number):
+    """When `flow:queued` was last put on the Issue (ISO time, sortable), or "" if no event is found."""
+    times = _lines(f"repos/{repo()}/issues/{int(number)}/events?per_page=100",
+                   '.[] | select(.event == "labeled" and .label.name == "flow:queued") | .created_at')
+    return times[-1] if times else ""
+
+
+ENTRY_WORKFLOW = "ai-flow-entry.yml"  # the same entry that ci-finish.yml wakes
+
+
+def wake_dispatcher(number):
+    _dispatch(ENTRY_WORKFLOW, ["--ref", "main", "-f", f"issue={int(number)}"], lambda r: True)
+
+
+def release_closed(number):
+    """A stage found its Issue closed (a cancellation, design 7.2). It writes nothing, drops `flow:running`, and
+    wakes the dispatcher so that the queue goes on."""
+    remove_label(number, "flow:running")
+    wake_dispatcher(number)
 
 
 def dispatch_stage(workflow, stage, issue, stub=None):

@@ -105,6 +105,9 @@ def prepare(args):
 
     if meta["round"] is None:
         return stop("error", "precondition: the dispatcher has not started this stage")
+    issue = gh_client.issue(args.issue)
+    if issue["state"] != "open":  # cancelled (design 7.2): publish writes nothing and frees the queue
+        return stop("issue_closed", "the issue is closed")
     locks = common.parse_locks(comments)
     if len(locks) != 1 or locks[0][0] != gh_client.BOT:
         return stop("error", "precondition: the issue needs exactly one lock written by the workflow")
@@ -114,7 +117,6 @@ def prepare(args):
         left = (datetime.date.fromisoformat(expires) - datetime.date.today()).days
         if left < flow["token_min_days_left"]:
             return stop("token_expiring", f"{left} days left")
-    issue = gh_client.issue(args.issue)
     body = common.normalize_body(issue["body"])
     meta["title"] = issue["title"]
     meta["issue_sha256"] = common.sha256(body)

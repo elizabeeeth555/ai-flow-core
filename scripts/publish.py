@@ -91,8 +91,10 @@ def publish(args):
         print(f"stage result={code}")
         return 0 if status == "done" else 1
 
-    if gh_client.issue(issue)["state"] != "open":
-        return finish("failed", "issue_closed")
+    if gh_client.issue(issue)["state"] != "open":  # cancelled (design 7.2): write nothing, free the queue
+        gh_client.release_closed(issue)
+        print("issue closed: nothing written")
+        return 0
     if result["status"] == "cannot_fix":
         why = (result.get("payload") or {}).get("reason", "")
         return finish("done", "cannot_fix", "直せないという報告です。変更は反映していません。\n\n"
