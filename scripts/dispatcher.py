@@ -245,10 +245,13 @@ class Dispatcher:
             failures, info = self.gate()
             if failures:
                 return self.stop("issue_gate", "\n".join(failures))
-            if lock.get("core-sha256") != info["core_sha256"]:
-                # follow the current values so that run_stage / advance do not stop on them; flow-sha stays
-                old_core = lock.get("core-sha256", "")
+            # always follow the current values (an edit of the supplement section changes only issue-sha256),
+            # so that run_stage / advance do not stop on them; flow-sha and spec-sha stay
+            old_core = lock.get("core-sha256", "")
+            core_changed = old_core != info["core_sha256"]
+            if core_changed or lock.get("issue-sha256") != info["issue_sha256"]:
                 lock = self.follow_lock(lock, info)
+            if core_changed:
                 gh_client.comment(self.number, "再開時に必須の節（目的・作業範囲・仕様IDと固定参照・完了条件・対象外）の変更を検出しました。"
                                                f"lock の core-sha256 `{old_core[:12]}` → 現在 `{info['core_sha256'][:12]}`。"
                                                "lock の issue-sha256 / core-sha256 を現在の値に更新して続行します（flow-sha は変えません）。")

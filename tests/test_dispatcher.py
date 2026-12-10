@@ -332,6 +332,23 @@ class Resume(Base):
         self.post(common.marker(name="review", status="done", result="needs_fix", pr=7, head=self.sha))
         self.assertEqual(self.go(), "dispatch:fix:3")  # the resumed review counts as round 1
 
+    def test_t19_supplement_only_edit_resumes_and_passes_later_checks(self):
+        self.stopped()
+        lock = common.parse_locks(self.comments)[0][1]
+        self.issue["body"] += "\n\n## 補足・方針\nこの方針で進める\n"  # not a required section
+        self.assertEqual(self.go(), "dispatch:implement:1")
+        self.assertFalse(any("必須の節" in c["body"] for c in self.comments))  # no change comment
+        new = common.parse_locks(self.comments)[0][1]
+        body = common.normalize_body(self.issue["body"])
+        self.assertEqual((new["flow-sha"], new["spec-sha"]), (lock["flow-sha"], lock["spec-sha"]))
+        self.assertEqual(new["core-sha256"], lock["core-sha256"])
+        self.assertEqual(new["issue-sha256"], common.sha256(body))
+        info = gates.issue_gate(self.issue, FLOW, self.repo, "o")[1]
+        self.assertEqual(gates.lock_mismatches(new, info), [])
+        self.pr["head"]["sha"] = self.sha
+        self.post(common.marker(name="implement", status="done", result="ok", pr=7, head=self.sha))
+        self.assertEqual(self.go(), "dispatch:review:1")
+
     def test_unchanged_required_sections_leave_no_change_comment(self):
         self.stopped()
         self.go()
