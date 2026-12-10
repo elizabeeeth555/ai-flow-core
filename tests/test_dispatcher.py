@@ -252,5 +252,78 @@ class Transitions(Base):
         self.assertEqual((self.names(), self.reasons()), (["needs-human"], ["error"]))
 
 
+class Resume(Base):
+    """Design 7.5. T18: the stage a resume goes back to and the round reset. T19: edits to the required sections."""
+
+    def stopped(self, *markers):
+        self.locked({"name": "implement", "status": "started", "round": 1}, *markers)
+        self.labels("needs-human", "flow:resume", "keep")
+
+    def resets(self):
+        return [c for c in self.comments if c["body"].startswith("<!-- ai-flow:round-reset at=")]
+
+    def test_busy_run_changes_nothing(self):
+        self.stopped()
+        self.stage_runs = [{"status": "in_progress", "display_title": "ai-flow-stage implement #1"}]
+        self.assertEqual(self.go(), "resume_busy")
+        self.assertEqual((self.names(), self.dispatched, self.resets()), (["keep", "needs-human"], [], []))
+
+    def test_t18_no_pr_goes_to_implement_with_a_reset(self):
+        self.stopped({"name": "fix", "status": "started", "round": 2}, {"name": "fix", "status": "failed", "result": "limit"})
+        self.assertEqual(self.go(), "dispatch:implement:1")  # rounds counted from the reset
+        self.assertEqual((self.names(), self.dispatched, len(self.resets())), (["flow:running", "keep"], ["implement"], 1))
+
+    def test_t18_open_pr_goes_to_review(self):
+        self.pr["head"]["sha"] = self.sha
+        self.stopped({"name": "implement", "status": "done", "result": "ok", "pr": 7, "head": self.sha})
+        self.assertEqual(self.go(), "dispatch:review:1")
+        self.assertEqual((self.names(), self.dispatched, len(self.resets())), (["flow:running", "keep"], ["review"], 1))
+
+    def test_t18_closed_pr_counts_as_no_pr(self):
+        self.pr["state"] = "closed"
+        self.stopped({"name": "implement", "status": "done", "result": "ok", "pr": 7, "head": HEAD})
+        self.assertEqual(self.go(), "dispatch:implement:1")
+
+    def test_t18_every_resume_resets(self):
+        self.stopped()
+        self.go()
+        self.labels("needs-human", "flow:resume")
+        self.post(common.marker(name="implement", status="failed", result="limit"))
+        self.go()
+        self.assertEqual(len(self.resets()), 2)
+
+    def test_t19_changed_required_section_is_recorded_and_resume_continues(self):
+        self.stopped()
+        lock = common.parse_locks(self.comments)[0][1]
+        self.issue["body"] = self.issue["body"].replace("- x\n", "- y\n")  # 対象外
+        self.assertEqual(self.go(), "dispatch:implement:1")
+        self.assertTrue(any("必須の節" in c["body"] and "変更" in c["body"] for c in self.comments))
+        self.assertEqual(common.parse_locks(self.comments)[0][1], lock)  # flow-sha and the rest stay as they were
+
+    def test_unchanged_required_sections_leave_no_change_comment(self):
+        self.stopped()
+        self.go()
+        self.assertFalse(any("必須の節" in c["body"] for c in self.comments))
+
+    def test_without_lock_the_gate_decides(self):
+        self.labels("needs-human", "flow:resume")
+        self.assertEqual(self.go(), "dispatch:implement:1")
+        self.assertEqual(len(common.parse_locks(self.comments)), 1)
+        self.comments, self.dispatched = [], []
+        self.issue["body"] = self.issue["body"].replace("## 完了条件\n1. x\n", "")
+        self.labels("needs-human", "flow:resume")
+        self.assertEqual(self.go(), "stop:issue_gate")
+        self.assertEqual((self.names(), self.dispatched), (["needs-human"], []))
+
+    def test_gate_is_not_skipped_and_waits_behind_another(self):
+        self.stopped()
+        self.running = [9]
+        self.assertEqual(self.go(), "queued")
+        self.assertEqual((self.names(), self.dispatched), (["flow:queued", "keep"], []))
+        self.running = []
+        self.assertEqual(self.go(), "dispatch:implement:1")  # queued with a lock is picked up again
+        self.assertEqual(len(self.resets()), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

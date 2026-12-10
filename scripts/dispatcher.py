@@ -146,10 +146,8 @@ class Dispatcher:
         if not engaged:
             print("not part of the flow")
             return "ignore"
-        if "flow:resume" in self.labels:  # resume is phase 2
-            self.drop("flow:resume")
-            gh_client.comment(self.number, "`flow:resume` はまだ実装されていません（フェーズ2）。状態は変えていません。")
-            return "resume_unsupported"
+        if "flow:resume" in self.labels:  # design 7.5
+            return self.resume(locks)
         if len(state) > 1:  # 30
             return self.stop("inconsistent", f"state labels: {', '.join(state)}")
         if len(locks) > 1 or any(login != gh_client.BOT for login, _ in locks):
@@ -171,6 +169,8 @@ class Dispatcher:
             return "idle"
         if state == "flow:queued" and not lock:
             return self.start()
+        if state == "flow:queued" and lock:  # put back by a resume
+            return self.restart(lock)
         if state == "flow:running" and lock:
             return self.advance(lock)
         return self.stop("inconsistent", f"state={state} lock={'yes' if lock else 'no'}")
@@ -187,23 +187,29 @@ class Dispatcher:
         self.load()
         return self.start()
 
-    def start(self):  # 4-7
+    def preflight(self):  # 4-6: the checks before any stage starts. (result, info); a result means: do not start
         others = [n for n in gh_client.open_issues_with("flow:running") if n != self.number]
         if others:
             self.status(f"実行待ち（#{others[0]} が実行中）")
-            return "queued"
+            return "queued", None
         failures, info = self.gate()  # run again right before the lock
         if failures:
-            return self.stop("issue_gate", "\n".join(failures))
+            return self.stop("issue_gate", "\n".join(failures)), None
         try:
             common.auto_merge(self.flow)
             if self.flow.get("subreview"):
                 common.check_families(self.flow, common.load_config(f"{self.config_dir}/agents/claude-code.yml"))
         except ValueError as e:
-            return self.stop("config_invalid", str(e))
+            return self.stop("config_invalid", str(e)), None
         expires = self.flow.get("token_expires_on")
         if expires and (datetime.date.fromisoformat(expires) - self.now.date()).days < self.flow["token_min_days_left"]:
-            return self.stop("token_expiring", f"expires on {expires}")
+            return self.stop("token_expiring", f"expires on {expires}"), None
+        return None, info
+
+    def start(self):  # 4-7
+        result, info = self.preflight()
+        if result:
+            return result
         head = gates._git(self.repo_dir, "rev-parse", "HEAD").stdout.strip()
         lock = common.lock_marker(head, info["issue_sha256"], info["core_sha256"], info["spec_sha"])
         gh_client.comment(self.number, f"{lock}\n開始時点を固定しました（flow-sha `{head[:7]}`）。")
@@ -211,6 +217,61 @@ class Dispatcher:
         wanted = os.environ.get("AI_FLOW_STUB", "").strip()
         self.stub = wanted if wanted in STUB_MODES else None  # fixed at the first stage, inherited afterwards
         return self.launch("implement", 1, {"flow-sha": head}, self.flow)
+
+    # ------------------------------------------------------------ resume (design 7.5)
+
+    def resume(self, locks):
+        if self.stage_running():  # 1
+            self.drop("flow:resume")
+            gh_client.comment(self.number, "段の実行が進行中のため、再開は何もしていません。`flow:resume` を外しました。")
+            return "resume_busy"
+        if len(locks) > 1 or any(login != gh_client.BOT for login, _ in locks):
+            self.drop("flow:resume")
+            return self.stop("inconsistent", "lock markers: more than one, or written by someone else")
+        lock = locks[0][1] if locks else None
+        current = {x["name"] for x in gh_client.issue(self.number).get("labels", [])}  # 2
+        wanted = {x for x in current if not x.startswith("flow:") and x != "needs-human"}
+        if wanted != current:
+            gh_client.set_labels(self.number, sorted(wanted))
+        self.labels = wanted
+        self.writable = True  # open, an Issue, and the stop labels are gone: an unexpected failure is `error` again
+        if lock is None:  # 3: stopped before the lock (issue_gate etc.): same gate as a new Issue
+            failures, _ = self.gate()
+            if failures:
+                return self.stop("issue_gate", "\n".join(failures))
+        else:  # 4: the lock is kept as it is; a change in the required sections is only recorded
+            failures, info = self.gate()
+            if failures:
+                return self.stop("issue_gate", "\n".join(failures))
+            if lock.get("core-sha256") != info["core_sha256"]:
+                gh_client.comment(self.number, "再開時に必須の節（目的・作業範囲・仕様IDと固定参照・完了条件・対象外）の変更を検出しました。"
+                                               f"lock の core-sha256 `{lock.get('core-sha256', '')[:12]}` → 現在 `{info['core_sha256'][:12]}`。"
+                                               "記録して続行します（flow-sha は変えません）。")
+        last = self.comments[-1]["id"] if self.comments else 0  # 5
+        gh_client.comment(self.number, f"<!-- ai-flow:round-reset at={last} -->\nラウンドをリセットしました（再開）。")
+        self.set_state("flow:queued")
+        self.load()
+        if lock is None:
+            return self.start()
+        return self.restart(lock)
+
+    def restart(self, lock):  # 6: the stage a resume goes back to
+        result, _ = self.preflight()
+        if result:
+            return result
+        flow = self.locked_flow(lock)
+        self.stub = next((m["stub"] for m in self.markers if m.get("stub") in STUB_MODES), None)
+        last = next((m for m in reversed(self.markers) if m.get("name") in ("implement", "fix")
+                     and m.get("status") == "done" and m.get("pr") and m.get("head")), None)
+        pr = None
+        if last:
+            writable, self.writable = self.writable, False  # reading only
+            pr = gh_client.pr(last["pr"])
+            self.writable = writable
+        self.set_state("flow:running")
+        if pr and pr["state"] == "open" and pr["user"]["login"] == gh_client.BOT:  # an open implementation PR: review
+            return self.review(last, lock, flow, max(self.rounds, 1))
+        return self.launch("implement", self.rounds + 1, lock, flow)
 
     def launch(self, stage, round_, lock, flow, **extra):
         """Write the `started` marker (which assigns the round), then dispatch the stage on main."""
@@ -327,7 +388,7 @@ class Dispatcher:
             definition=gh_client.file_at(f".github/workflows/{ci['workflow']}", head),
             required_version=ci["version"], bot=gh_client.BOT)
 
-    def review(self, last, lock, flow):  # 8
+    def review(self, last, lock, flow, round_=None):  # 8
         pr, failure = self.pipeline_pr(last)
         if failure:
             return failure
@@ -337,7 +398,7 @@ class Dispatcher:
                  "sensitive": "+".join(info["sensitive"]) or "none", "spec_change": "yes" if info["spec"] else "no"}
         if (flow.get("subreview") or {}).get("force"):
             extra["subreview"] = "required"
-        return self.launch("review", self.rounds, lock, flow, **extra)
+        return self.launch("review", round_ or self.rounds, lock, flow, **extra)
 
     def merge(self, last, lock, flow):
         pr, failure = self.pipeline_pr(last)

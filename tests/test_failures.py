@@ -141,7 +141,7 @@ class NothingWritten(base.Base):
             self.comments = []
             self.locked()
             self.labels(label, "flow:resume")
-            self.check("remove_label")
+            self.check("set_labels")  # resume: the first write is the label normalization
 
     def test_running_stage_with_a_failing_status_comment(self):
         self.labels("flow:start")
