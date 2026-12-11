@@ -230,6 +230,33 @@ class Stage(Repo):
         self.assertEqual(self.go(), "stop:go_pending")
         self.assertEqual((self.merged, self.names()), ([], ["needs-human"]))
 
+    def test_human_merge_after_go_pending_completes_the_issue(self):
+        """The whole path: GO held for a person -> the person merges -> the entry wakes the dispatcher -> done."""
+        self.assertEqual(self.run_merge(), "go_pending")
+        self.assertEqual(self.go(), "stop:go_pending")
+        self.assertEqual(self.names(), ["needs-human"])
+        self.assertEqual(self.go(), "idle")  # not merged yet: still waiting for the person
+        self.assertEqual((self.closed, self.names()), ([], ["needs-human"]))
+        self.pr.update(merged=True, state="closed")  # the person merges
+        self.assertEqual(self.go(), "done")
+        self.assertEqual((self.merged, self.closed, self.names()), ([], [1], ["flow:done"]))
+        self.assertEqual(self.go(), "idle")  # a second wake-up changes nothing
+        self.assertEqual((self.closed, self.names()), ([1], ["flow:done"]))
+
+    def test_merged_pr_that_is_not_ours_does_not_complete_a_stopped_issue(self):
+        self.assertEqual(self.run_merge(), "go_pending")
+        self.assertEqual(self.go(), "stop:go_pending")
+        self.pr.update(merged=True, state="closed", user={"login": "someone"})
+        self.assertEqual(self.go(), "idle")
+        self.assertEqual((self.closed, self.names()), ([], ["needs-human"]))
+
+    def test_stopped_before_merge_stage_and_merged_by_hand_completes(self):
+        self.to_review({"name": "review", "status": "failed", "result": "subreview_limit"})
+        self.assertEqual(self.go(), "stop:subreview_limit")
+        self.pr.update(merged=True, state="closed")
+        self.assertEqual(self.go(), "done")
+        self.assertEqual((self.closed, self.names()), ([1], ["flow:done"]))
+
     def test_merge_stage_wakes_the_dispatcher_except_when_it_restarted_the_ci(self):
         woke = []
         with mock.patch.object(gh_client, "wake_dispatcher", woke.append):
