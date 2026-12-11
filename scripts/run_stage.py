@@ -85,9 +85,17 @@ def prepare(args):
     base_sha = git(["rev-parse", "HEAD"], args.workdir).strip()
     branch = f"ai/issue-{args.issue}"
     comments = gh_client.comments(args.issue)
-    markers = common.parse_markers([c["body"] for c in comments if c["login"] == gh_client.BOT])
-    done = [m for m in markers if m.get("name") in ("implement", "fix") and m.get("status") == "done"
-            and m.get("head")]
+    bot_bodies = [c["body"] for c in comments if c["login"] == gh_client.BOT]
+    markers = common.parse_markers(bot_bodies)
+
+    def finished(bodies):
+        return [m for m in common.parse_markers(bodies) if m.get("name") in ("implement", "fix")
+                and m.get("status") == "done" and m.get("head")]
+    done = finished(bot_bodies)
+    # flow:resume writes a round-reset (dispatcher.py); an implement finished before it was reopened for a rebuild,
+    # so only the stages after the latest reset count for the "implement already done" check.
+    reset = max((i for i, b in enumerate(bot_bodies) if b.startswith("<!-- ai-flow:round-reset")), default=-1)
+    done_since_reset = finished(bot_bodies[reset + 1:])
     # The dispatcher numbers the round when it starts a stage; a stage it did not start does not run.
     started = markers[-1] if markers else {}
     if (started.get("name"), started.get("status")) != (args.stage, "started"):
@@ -129,7 +137,7 @@ def prepare(args):
     ids, spec_path, spec_sha = info["ids"], info["spec_path"], info["spec_sha"]
     allowed, excerpts = info["allowed"], info["excerpts"]
     meta.update(allowed=allowed, spec_sha=spec_sha)
-    if args.stage == "implement" and done:
+    if args.stage == "implement" and done_since_reset:
         return stop("error", "precondition: implement already done for this issue")
     if args.stage in ("fix", "review") and not done:
         return stop("error", f"precondition: {args.stage} without a finished implement stage")
