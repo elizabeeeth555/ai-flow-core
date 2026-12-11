@@ -186,9 +186,10 @@ class EndToEnd(unittest.TestCase):
         cli = self.fake_cli("open('calc.py','a').write('def subtract(a, b):\\n    return a - b\\n')\n" + self.OK)
         self.assertEqual(self.do_publish(self.stage("implement", cli, self.work), "implement"), 0)
         stale = sh("git", "rev-parse", "refs/heads/ai/issue-1", cwd=self.origin)  # PR closed unmerged, branch stays
-        # flow:resume restarts from a fresh checkout of main. (run_stage's "implement already done" precondition is
-        # a separate matter, reported apart from this change; only publish's push is under test here.)
-        self.comments[:] = [c for c in self.comments if not ("name=implement " in c and " status=done " in c)]
+        # flow:resume: the dispatcher writes a round-reset and restarts implement from a fresh checkout of main.
+        # The first implement's done marker stays in the comments (the real state); run_stage must still let it run.
+        self.assertTrue(any("name=implement " in c and " status=done " in c for c in self.comments))
+        self.comments.append("<!-- ai-flow:round-reset at=1 -->\nラウンドをリセットしました（再開）。")
         for repo in (self.work, self.pub):
             sh("git", "checkout", "-qf", self.sha, cwd=repo)
         cli = self.fake_cli("open('calc.py','a').write('def subtract(a, b):\\n    return a - b  # again\\n')\n" + self.OK)
@@ -198,6 +199,12 @@ class EndToEnd(unittest.TestCase):
         self.assertNotEqual(new, stale)
         self.assertEqual(new, sh("git", "rev-parse", "HEAD", cwd=self.pub))
         self.assertEqual(sh("git", "rev-parse", "refs/heads/main", cwd=self.origin), self.sha)
+
+    def test_implement_after_a_done_implement_still_stops_without_a_reset(self):
+        cli = self.fake_cli("open('calc.py','a').write('def subtract(a, b):\\n    return a - b\\n')\n" + self.OK)
+        self.assertEqual(self.do_publish(self.stage("implement", cli, self.work), "implement"), 0)
+        run = self.stage("implement", cli, self.work)
+        self.assertIn("implement already done", open(f"{run}/out/result.json").read())
 
     def test_only_flow_branches_can_be_force_pushed(self):
         for name in ("main", "ai/issue-1x", "ai/issue-", "feature/ai/issue-1"):
