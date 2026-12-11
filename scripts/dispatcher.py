@@ -280,6 +280,9 @@ class Dispatcher:
         raise RuntimeError("lock comment not found")
 
     def restart(self, lock):  # 6: the stage a resume goes back to
+        merged = self.merged_by_hand()  # the PR is already merged (a person, or a merge whose record was lost): done,
+        if merged:  # not a re-implementation. Needs no turn in the queue, so it comes before the preflight
+            return self.after_merge({**merged, "result": "merged"}, lock, None)
         result, _ = self.preflight()
         if result:
             return result
