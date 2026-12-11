@@ -166,6 +166,10 @@ class Dispatcher:
             self.drop("flow:start")
             gh_client.comment(self.number, f"`{state}` の Issue には `flow:start` を使えません。")
             return "start_ignored"
+        if state == "needs-human" and lock:  # a person may have merged the PR by hand (design 3 #23)
+            merged = self.merged_by_hand()
+            if merged:
+                return self.after_merge({**merged, "result": "merged"}, lock, None)
         if state in ("needs-human", "flow:done"):
             print(f"{state}: nothing to do")
             return "idle"
@@ -374,6 +378,18 @@ class Dispatcher:
         self.writable = writable
         if pr.get("merged") and pr["head"]["sha"] == started.get("head"):
             return {**started, "status": "done", "result": "merged"}
+        return None
+
+    def merged_by_hand(self):
+        """The PR of this Issue's last finished implement/fix stage, if it is ours and has been merged. Read only:
+        a stopped Issue is not ours to record a failure on."""
+        last = next((m for m in reversed(self.markers) if m.get("name") in ("implement", "fix")
+                     and m.get("status") == "done" and m.get("pr")), None)
+        if not last:
+            return None
+        pr = gh_client.pr(last["pr"])
+        if pr.get("merged") and pr["user"]["login"] == gh_client.BOT and pr["head"]["ref"] == f"ai/issue-{self.number}":
+            return last
         return None
 
     def fix(self, cause, reason, details, lock, flow, **extra):
