@@ -182,6 +182,41 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("result=ok", self.comments[-1])
         self.assertIn("round=2", self.comments[-1])
 
+    def test_resume_after_an_unmerged_closed_pr_overwrites_the_stale_branch(self):
+        cli = self.fake_cli("open('calc.py','a').write('def subtract(a, b):\\n    return a - b\\n')\n" + self.OK)
+        self.assertEqual(self.do_publish(self.stage("implement", cli, self.work), "implement"), 0)
+        stale = sh("git", "rev-parse", "refs/heads/ai/issue-1", cwd=self.origin)  # PR closed unmerged, branch stays
+        # flow:resume restarts from a fresh checkout of main. (run_stage's "implement already done" precondition is
+        # a separate matter, reported apart from this change; only publish's push is under test here.)
+        self.comments[:] = [c for c in self.comments if not ("name=implement " in c and " status=done " in c)]
+        for repo in (self.work, self.pub):
+            sh("git", "checkout", "-qf", self.sha, cwd=repo)
+        cli = self.fake_cli("open('calc.py','a').write('def subtract(a, b):\\n    return a - b  # again\\n')\n" + self.OK)
+        self.assertEqual(self.do_publish(self.stage("implement", cli, self.work), "implement"), 0)
+        self.assertIn("result=", self.comments[-1])
+        new = sh("git", "rev-parse", "refs/heads/ai/issue-1", cwd=self.origin)
+        self.assertNotEqual(new, stale)
+        self.assertEqual(new, sh("git", "rev-parse", "HEAD", cwd=self.pub))
+        self.assertEqual(sh("git", "rev-parse", "refs/heads/main", cwd=self.origin), self.sha)
+
+    def test_only_flow_branches_can_be_force_pushed(self):
+        for name in ("main", "ai/issue-1x", "ai/issue-", "feature/ai/issue-1"):
+            with self.assertRaises(RuntimeError):
+                publish.push_branch(name, self.pub)
+
+    def test_lease_refuses_a_branch_that_moved_after_it_was_read(self):
+        sh("git", "push", "-q", "origin", "HEAD:refs/heads/ai/issue-1", cwd=self.work)
+        real = publish.git
+
+        def moved(args, cwd):
+            out = real(args, cwd)
+            if args[0] == "ls-remote":  # somebody pushes right after we looked
+                sh("git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "x", cwd=self.work)
+                sh("git", "push", "-q", "origin", "HEAD:refs/heads/ai/issue-1", cwd=self.work)
+            return out
+        with mock.patch.object(publish, "git", moved), self.assertRaises(RuntimeError):
+            publish.push_branch("ai/issue-1", self.pub)
+
     def test_cannot_fix_is_not_applied(self):
         cli = self.fake_cli("open('calc.py','a').write('x = 1\\n')\n" + self.OK.replace(repr(BLOCK), repr(CANNOT)))
         run = self.stage("implement", cli, self.work)

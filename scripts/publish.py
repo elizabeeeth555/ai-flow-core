@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -22,6 +23,18 @@ def git(args, cwd):
     if p.returncode != 0:
         raise RuntimeError(f"git {args[0]} failed: {p.stderr[:500]}")
     return p.stdout
+
+
+def push_branch(branch, cwd):
+    """Push HEAD to the flow's own work branch, overwriting a stale one left by a PR closed unmerged (resume).
+    Only `ai/issue-<n>` can be pushed this way; the lease pins the remote value we looked at, so a branch that
+    moved in between is not overwritten."""
+    if not re.fullmatch(r"ai/issue-[0-9]+", branch):
+        raise RuntimeError(f"refusing to force-push {branch!r}")
+    ref = f"refs/heads/{branch}"
+    line = git(["ls-remote", "origin", ref], cwd).strip()
+    remote = line.split()[0] if line else ""  # empty: the branch must not exist yet
+    git(["push", f"--force-with-lease={ref}:{remote}", "origin", f"HEAD:{ref}"], cwd)
 
 
 def read_text(path, limit=None):
@@ -130,7 +143,7 @@ def publish(args):
         return finish("failed", code, common.fenced("\n".join(violations)))
 
     git(["commit", "-m", f"ai-flow: {stage} for #{issue} (round {meta['round']})"], args.workdir)
-    git(["push", "origin", f"HEAD:refs/heads/{branch}"], args.workdir)
+    push_branch(branch, args.workdir)
     head = git(["rev-parse", "HEAD"], args.workdir).strip()
     pr = gh_client.find_pr(branch)
     if pr is None:
