@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
 
@@ -29,7 +28,7 @@ def push_branch(branch, cwd):
     """Push HEAD to the flow's own work branch, overwriting a stale one left by a PR closed unmerged (resume).
     Only `ai/issue-<n>` can be pushed this way; the lease pins the remote value we looked at, so a branch that
     moved in between is not overwritten."""
-    if not re.fullmatch(r"ai/issue-[0-9]+", branch):
+    if not common.is_work_branch(branch):
         raise RuntimeError(f"refusing to force-push {branch!r}")
     ref = f"refs/heads/{branch}"
     line = git(["ls-remote", "origin", ref], cwd).strip()
@@ -87,7 +86,7 @@ def publish(args):
     flow = common.load_config(f"{args.config}/config/flow.yml")
     meta = json.load(open(f"{args.artifacts}/meta.json"))
     result = json.load(open(f"{args.artifacts}/result.json"))
-    issue, stage, branch = int(meta["issue"]), meta["stage"], f"ai/issue-{int(meta['issue'])}"
+    issue, stage, branch = int(meta["issue"]), meta["stage"], common.branch_name(meta["issue"])
     if (stage, issue) != (args.stage, args.issue):
         raise RuntimeError("artifact does not belong to this run")
     base = {"name": stage, "round": meta["round"], "tier": (result.get("agent") or {}).get("tier"),

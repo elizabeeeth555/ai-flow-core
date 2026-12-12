@@ -8,6 +8,30 @@ TOKEN_ENV = ("CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "GITHUB_TOKEN", "GH_TO
 TOKEN_SHAPE = re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}|(?<![A-Za-z0-9])sk-[A-Za-z0-9_\-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}")
 
 
+BRANCH_RE = re.compile(r"ai/issue-([0-9]+)")
+
+
+def branch_name(issue):
+    """The one work branch of an Issue. Every script derives the name here."""
+    return f"ai/issue-{int(issue)}"
+
+
+def is_work_branch(name):
+    """True only for exactly `ai/issue-<n>` (a prefix, suffix or other namespace does not count)."""
+    return BRANCH_RE.fullmatch(str(name)) is not None
+
+
+def pr_merged(pr, *, head=None, author=None, branch=None):
+    """Is this PR (GitHub API object) merged, and does it also match every condition that is given?
+    head: the PR head sha must be this commit. author: the PR was opened by this login.
+    branch: the PR head ref must be this branch. Conditions left out are not checked."""
+    if not pr.get("merged"):
+        return False
+    return ((head is None or pr["head"]["sha"] == head)
+            and (author is None or pr["user"]["login"] == author)
+            and (branch is None or pr["head"]["ref"] == branch))
+
+
 def load_config(path):
     """Config files are named *.yml but written as JSON (a YAML subset), so no YAML library is needed."""
     with open(path, encoding="utf-8") as f:

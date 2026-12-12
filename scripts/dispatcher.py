@@ -379,7 +379,7 @@ class Dispatcher:
         writable, self.writable = self.writable, False  # unknown whether merged: do not record a failure
         pr = gh_client.pr(started["pr"])
         self.writable = writable
-        if pr.get("merged") and pr["head"]["sha"] == started.get("head"):
+        if common.pr_merged(pr, head=started.get("head")):
             return {**started, "status": "done", "result": "merged"}
         return None
 
@@ -391,7 +391,7 @@ class Dispatcher:
         if not last:
             return None
         pr = gh_client.pr(last["pr"])
-        if pr.get("merged") and pr["user"]["login"] == gh_client.BOT and pr["head"]["ref"] == f"ai/issue-{self.number}":
+        if common.pr_merged(pr, author=gh_client.BOT, branch=common.branch_name(self.number)):
             return last
         return None
 
@@ -413,7 +413,7 @@ class Dispatcher:
         if not last.get("pr") or not last.get("head"):
             return None, self.stop("inconsistent", "stage marker without PR or head")
         pr = gh_client.pr(last["pr"])
-        if pr["state"] != "open" or pr["user"]["login"] != gh_client.BOT or pr["head"]["ref"] != f"ai/issue-{self.number}":
+        if pr["state"] != "open" or pr["user"]["login"] != gh_client.BOT or pr["head"]["ref"] != common.branch_name(self.number):
             return None, self.stop("inconsistent", f"PR #{last['pr']} is not an open pipeline PR for this issue")
         if pr["head"]["sha"] != last["head"]:
             return None, self.stop("head_moved", "the PR head is not the commit the last stage saw")
@@ -423,7 +423,7 @@ class Dispatcher:
         ci = flow["ci"]
         return gates.ci_result(
             runs=gh_client.workflow_runs(ci["workflow"], f"head_sha={head}&per_page=50"),
-            statuses=gh_client.statuses(head), branch=f"ai/issue-{self.number}", head_sha=head, context=ci["context"],
+            statuses=gh_client.statuses(head), branch=common.branch_name(self.number), head_sha=head, context=ci["context"],
             definition=gh_client.file_at(f".github/workflows/{ci['workflow']}", head),
             required_version=ci["version"], bot=gh_client.BOT)
 

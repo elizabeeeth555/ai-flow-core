@@ -37,7 +37,7 @@ def evaluate(issue_number, flow, repo_dir, ci_run=None, main_ref="origin/main"):
     """Returns (result, checks, facts). Read only."""
     markers, lock, number = read_state(issue_number)
     pr = read_pr(number)
-    head, branch = pr["head"]["sha"], f"ai/issue-{issue_number}"
+    head, branch = pr["head"]["sha"], common.branch_name(issue_number)
     issue = gh_client.issue(issue_number)
     failures, info = gates.issue_gate(issue, flow, repo_dir, gh_client.repo().split("/")[0], main_ref)
     failures += gates.lock_mismatches(lock, info) if not failures else []
@@ -88,7 +88,7 @@ def stage(issue, flow, repo_dir):
         if any(m.get("name") == "merge" and m.get("ci-restart") and m.get("head") == facts["head"] for m in markers):
             result = "ci_unreported"
         else:
-            gh_client.dispatch(flow["ci"]["workflow"], f"ai/issue-{issue}")
+            gh_client.dispatch(flow["ci"]["workflow"], common.branch_name(issue))
             result, restart = "ci_pending", 1
     auto = common.auto_merge(flow)
     if result == "go" and auto:  # re-read right before merging (design 4.3, decision D)
