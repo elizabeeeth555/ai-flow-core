@@ -83,7 +83,7 @@ def prepare(args):
     out = os.path.join(args.run_dir, "out")
     os.makedirs(out, exist_ok=True)
     base_sha = git(["rev-parse", "HEAD"], args.workdir).strip()
-    branch = f"ai/issue-{args.issue}"
+    branch = common.branch_name(args.issue)
     comments = gh_client.comments(args.issue)
     bot_bodies = [c["body"] for c in comments if c["login"] == gh_client.BOT]
     markers = common.parse_markers(bot_bodies)

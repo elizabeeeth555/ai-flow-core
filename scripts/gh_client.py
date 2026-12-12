@@ -247,5 +247,5 @@ def merge_pr(number, head_sha):
         if not e.transient:
             raise
         found = pr(number)
-        if not (found.get("merged") and found["head"]["sha"] == head_sha):
+        if not common.pr_merged(found, head=head_sha):
             raise
